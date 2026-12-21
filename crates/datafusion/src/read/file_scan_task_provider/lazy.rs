@@ -33,6 +33,7 @@ use iceberg::expr::Predicate;
 use iceberg::scan::{FileScanTask, FileScanTaskStream, TableScan};
 use iceberg::spec::SnapshotRef;
 use iceberg::table::Table;
+use uuid::Uuid;
 
 use super::eager::EagerFileScanTaskProvider;
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
@@ -116,6 +117,7 @@ impl LazyFileScanTaskProvider {
                 "Iceberg eager planning requires at least one target partition"
             );
         }
+        let current_snapshot_of = self.current_snapshot_of();
         let mut tasks = self.scan.plan_files().await.map_err(to_datafusion_error)?;
         let mut groups = Vec::new();
         let mut partition = 0;
@@ -129,7 +131,17 @@ impl LazyFileScanTaskProvider {
         if groups.is_empty() {
             groups.push(Vec::new());
         }
-        EagerFileScanTaskProvider::try_new(groups)
+        Ok(EagerFileScanTaskProvider::try_new(groups)?
+            .with_current_snapshot_of(current_snapshot_of))
+    }
+
+    /// The table's UUID and the snapshot that was current when the scan was planned.
+    /// `None` if the scan selects a snapshot itself.
+    pub(crate) fn current_snapshot_of(&self) -> Option<(Uuid, Option<i64>)> {
+        let snapshot = self.scan.snapshot().map(|snapshot| snapshot.snapshot_id());
+        self.snapshot_id
+            .is_none()
+            .then(|| (self.table.metadata().uuid(), snapshot))
     }
 
     /// Table retained for discovery, including its metadata and storage access.

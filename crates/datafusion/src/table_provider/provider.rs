@@ -15,13 +15,15 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{exec_datafusion_err, not_impl_err};
+use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -34,14 +36,17 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
-use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
+use crate::read::{
+    EagerFileScanTaskProvider, FileScanTaskProviderBuilder, IcebergDataSource,
+    LazyFileScanTaskProvider,
+};
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
-/// to resolve a scan and whether the table can accept an append.
+/// to resolve a scan and whether the table can accept an insert.
 #[derive(Debug, Clone)]
 pub struct IcebergTableProvider {
     source: IcebergTableSource,
@@ -55,7 +60,7 @@ pub struct IcebergTableProvider {
     reason = "one per provider; boxing `table` would change the public type"
 )]
 pub enum IcebergTableSource {
-    /// Each scan or append loads this identifier through the catalog.
+    /// Each scan or insert loads this identifier through the catalog.
     Catalog {
         catalog: Arc<dyn Catalog>,
         ident: TableIdent,
@@ -68,7 +73,7 @@ pub enum IcebergTableSource {
 }
 
 impl IcebergTableProvider {
-    /// Resolves a live table's schema. Subsequent scans and appends refresh
+    /// Resolves a live table's schema. Subsequent scans and inserts refresh
     /// through the same Iceberg catalog.
     pub async fn from_catalog(
         catalog: Arc<dyn Catalog>,
@@ -198,18 +203,25 @@ impl TableProvider for IcebergTableProvider {
                 "Write operations are not supported on a detached Iceberg table"
             );
         };
-        if insert_op != InsertOp::Append {
-            return not_impl_err!(
-                "IcebergTableProvider supports only append inserts, \
-                 got {insert_op}"
-            );
-        }
+        let overwrite = match insert_op {
+            InsertOp::Append => false,
+            InsertOp::Overwrite => true,
+            InsertOp::Replace => {
+                return not_impl_err!(
+                    "IcebergTableProvider supports only append and overwrite \
+                     inserts, got {insert_op}"
+                );
+            }
+        };
 
         // Load fresh table metadata from catalog
         let table = catalog
             .load_table(ident)
             .await
             .map_err(to_datafusion_error)?;
+        if overwrite {
+            check_reads_current_snapshot(&input, &table)?;
+        }
 
         let input = project_with_partition(input, &table)?;
         let write_plan = Arc::new(IcebergWriteExec::try_new(table.clone(), input)?);
@@ -219,8 +231,51 @@ impl TableProvider for IcebergTableProvider {
 
         Ok(Arc::new(DataSinkExec::new(
             coalesce_partitions,
-            Arc::new(IcebergCommitSink::new(table, catalog.clone())),
+            Arc::new(
+                IcebergCommitSink::new(table, catalog.clone()).with_overwrite(overwrite),
+            ),
             None,
         )))
     }
+}
+
+/// Checks that `input` reads `table` only in its current snapshot, or in one the
+/// query selects itself.
+///
+/// The files of the current snapshot are replaced, so an older scan would lose the
+/// rows committed in between. DataFusion plans uncorrelated scalar subqueries outside
+/// `input`, so their scans aren't checked.
+fn check_reads_current_snapshot(
+    input: &Arc<dyn ExecutionPlan>,
+    table: &Table,
+) -> Result<()> {
+    let metadata = table.metadata();
+    input.apply(|node| {
+        let scanned = node
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
+            .and_then(|source| {
+                let provider = source.file_scan_task_provider() as &dyn Any;
+                provider
+                    .downcast_ref::<LazyFileScanTaskProvider>()
+                    .and_then(|lazy| lazy.current_snapshot_of())
+                    .or_else(|| {
+                        provider
+                            .downcast_ref::<EagerFileScanTaskProvider>()
+                            .and_then(|eager| eager.current_snapshot_of())
+                    })
+            });
+        if let Some((uuid, snapshot)) = scanned
+            && uuid == metadata.uuid()
+            && snapshot != metadata.current_snapshot_id()
+        {
+            return exec_err!(
+                "Table {} changed while a statement that reads and writes it was being planned; \
+                 run the statement again",
+                table.identifier()
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    Ok(())
 }

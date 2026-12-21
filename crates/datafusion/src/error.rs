@@ -16,7 +16,7 @@
 // under the License.
 
 use datafusion::error::DataFusionError;
-use iceberg::{Error, ErrorKind};
+use iceberg::{CommitErrorKind, Error, ErrorKind};
 
 /// Converts a datafusion error into an iceberg error.
 pub fn from_datafusion_error(error: DataFusionError) -> Error {
@@ -67,7 +67,8 @@ fn parse_iceberg_error_kind(context: &str) -> Option<ErrorKind> {
         "NamespaceNotFound" => Some(ErrorKind::NamespaceNotFound),
         "TableNotFound" => Some(ErrorKind::TableNotFound),
         "FeatureUnsupported" => Some(ErrorKind::FeatureUnsupported),
-        "CatalogCommitConflicts" => Some(ErrorKind::CatalogCommitConflicts),
+        "CommitConflict" => Some(ErrorKind::Commit(CommitErrorKind::Conflict)),
+        "CommitStateUnknown" => Some(ErrorKind::Commit(CommitErrorKind::StateUnknown)),
         _ => None,
     }
 }

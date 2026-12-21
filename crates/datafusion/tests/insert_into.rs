@@ -512,7 +512,7 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
+async fn rejects_replace_inserts() -> Result<(), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let ident = TableIdent::from_strs(["sales", "orders"])?;
     let schema = Schema::builder()
@@ -526,18 +526,16 @@ async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
     fixtures.table(ident.clone(), schema).create().await?;
     let provider = IcebergTableProvider::from_catalog(fixtures.catalog(), ident).await?;
     let ctx = SessionContext::new();
-    for op in [InsertOp::Overwrite, InsertOp::Replace] {
-        let input = Arc::new(EmptyExec::new(provider.schema()));
-        let error = provider
-            .insert_into(&ctx.state(), input, op)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, DataFusionError::NotImplemented(ref message)
-            if message == &format!("IcebergTableProvider supports only append inserts, got {op}")),
-            "{error}"
-        );
-    }
+    let input = Arc::new(EmptyExec::new(provider.schema()));
+    let error = provider
+        .insert_into(&ctx.state(), input, InsertOp::Replace)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, DataFusionError::NotImplemented(ref message)
+        if message == "IcebergTableProvider supports only append and overwrite inserts, got Replace Into"),
+        "{error}"
+    );
     Ok(())
 }
 
