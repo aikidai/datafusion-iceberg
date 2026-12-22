@@ -44,7 +44,8 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use iceberg::Catalog;
 use iceberg::metadata_columns::{
-    RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, is_metadata_column_name,
+    RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+    RESERVED_COL_NAME_POS, RESERVED_COL_NAME_ROW_ID, is_metadata_column_name,
 };
 use iceberg::spec::FormatVersion;
 use iceberg::table::Table;
@@ -93,7 +94,7 @@ pub(crate) async fn plan_merge(
     target_schema: ArrowSchemaRef,
     merge: Merge,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    validate(&table, &target_schema, &merge)?;
+    validate(&target_schema, &merge)?;
     let insert_only = !merge.clauses.iter().any(changes_target);
     let logical = logical_plan(&table, &target_schema, &merge, insert_only)?;
     let input = state.create_physical_plan(&logical).await?;
@@ -141,21 +142,12 @@ fn changes_target(clause: &MergeIntoClause) -> bool {
     !matches!(clause.action, MergeIntoAction::Insert { .. })
 }
 
-fn validate(table: &Table, target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
-    let metadata = table.metadata();
+fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
     for field in target_schema.fields() {
         let name = field.name().as_str();
         if is_metadata_column_name(name) || [OP_COLUMN, CLAUSE].contains(&name) {
             return plan_err!("MERGE INTO a table with a column named {name}");
         }
-    }
-    if metadata.format_version() >= FormatVersion::V3
-        && merge.clauses.iter().any(changes_target)
-    {
-        return not_impl_err!(
-            "MERGE INTO a format version 3 table supports only WHEN NOT MATCHED \
-             THEN INSERT, because rewritten rows would lose their row lineage"
-        );
     }
     for clause in &merge.clauses {
         let inserts = matches!(clause.action, MergeIntoAction::Insert { .. });
@@ -266,6 +258,17 @@ fn logical_plan(
                 .alias(field.name()))
         })
         .collect::<Result<Vec<_>>>()?;
+    let lineage = if !insert_only && has_row_lineage(table) {
+        let updated_at = target_column(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER);
+        let changed = Expr::Column(Column::new_unqualified(CLAUSE)).is_not_null();
+        vec![
+            target_column(RESERVED_COL_NAME_ROW_ID).alias(RESERVED_COL_NAME_ROW_ID),
+            case([(changed, null(&DataType::Int64)?)], updated_at)
+                .alias(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER),
+        ]
+    } else {
+        vec![]
+    };
     let (file, pos) = if insert_only {
         (null(&DataType::Utf8)?, null(&DataType::Int64)?)
     } else {
@@ -293,13 +296,18 @@ fn logical_plan(
     let op_column = Expr::Column(Column::new_unqualified(OP_COLUMN));
     joined
         .project(columns)?
-        .project(output.into_iter().chain([
+        .project(output.into_iter().chain(lineage).chain([
             file.alias(RESERVED_COL_NAME_FILE),
             pos.alias(RESERVED_COL_NAME_POS),
             row_op.alias(OP_COLUMN),
         ]))?
         .filter(op_column.is_not_null())?
         .build()
+}
+
+/// Whether the rows of `table` have IDs, which must follow a row to another data file.
+fn has_row_lineage(table: &Table) -> bool {
+    table.metadata().format_version() >= FormatVersion::V3
 }
 
 /// Rewrites the statement's expressions for the join's output, and builds the
@@ -447,10 +455,11 @@ fn case(branches: impl IntoIterator<Item = (Expr, Expr)>, otherwise: Expr) -> Ex
     Expr::Case(Case::new(None, branches, Some(Box::new(otherwise))))
 }
 
-/// Scans the merged snapshot with the metadata columns that identify a row.
+/// Scans the merged snapshot with the metadata columns that identify a row and, in format
+/// version 3, those that must follow it to another data file.
 ///
-/// Iceberg's reader returns `_file` run-end encoded. The scan decodes it, so that the rest
-/// of the plan handles plain strings.
+/// Iceberg's reader returns some of them run-end encoded. The scan decodes them, so that
+/// the rest of the plan handles plain values.
 #[derive(Debug)]
 struct MergeTarget {
     table: Table,
@@ -459,14 +468,23 @@ struct MergeTarget {
 
 impl MergeTarget {
     fn new(table: Table, target_schema: &ArrowSchema) -> Self {
-        let metadata_columns = [
+        let mut metadata_columns = vec![
             Field::new(RESERVED_COL_NAME_FILE, DataType::Utf8, false),
             Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false),
         ];
+        if has_row_lineage(&table) {
+            metadata_columns.extend(
+                [
+                    RESERVED_COL_NAME_ROW_ID,
+                    RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+                ]
+                .map(|name| Field::new(name, DataType::Int64, true)),
+            );
+        }
         let fields = target_schema.fields().iter().cloned();
         let schema = ArrowSchema::new(
             fields
-                .chain(metadata_columns.map(Arc::new))
+                .chain(metadata_columns.into_iter().map(Arc::new))
                 .collect::<Vec<_>>(),
         );
         Self {
@@ -493,16 +511,15 @@ impl TableProvider for MergeTarget {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let file_type = DataType::RunEndEncoded(
-            Arc::new(Field::new("run_ends", DataType::Int32, false)),
-            Arc::new(Field::new("values", DataType::Utf8, true)),
-        );
         let fields = self.schema.fields().iter().map(|field| {
-            if field.name() == RESERVED_COL_NAME_FILE {
-                Arc::new(field.as_ref().clone().with_data_type(file_type.clone()))
-            } else {
-                Arc::clone(field)
+            if !is_run_end_encoded(field.name()) {
+                return Arc::clone(field);
             }
+            let encoded = DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", field.data_type().clone(), true)),
+            );
+            Arc::new(field.as_ref().clone().with_data_type(encoded))
         });
         let scan_schema = Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()));
         let scan = scan_table(
@@ -516,14 +533,15 @@ impl TableProvider for MergeTarget {
         )
         .await?;
         let output = scan.schema();
-        if output.field_with_name(RESERVED_COL_NAME_FILE).is_err() {
+        if !output.fields().iter().any(|f| is_run_end_encoded(f.name())) {
             return Ok(scan);
         }
         let exprs = output.fields().iter().enumerate().map(|(index, field)| {
             let column: Arc<dyn PhysicalExpr> =
                 Arc::new(PhysicalColumn::new(field.name(), index));
-            let expr = if field.name() == RESERVED_COL_NAME_FILE {
-                cast(column, &output, DataType::Utf8)?
+            let expr = if is_run_end_encoded(field.name()) {
+                let decoded = self.schema.field_with_name(field.name())?.data_type();
+                cast(column, &output, decoded.clone())?
             } else {
                 column
             };
@@ -541,6 +559,15 @@ impl TableProvider for MergeTarget {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
     }
+}
+
+/// Whether Iceberg's reader returns metadata column `name` run-end encoded.
+fn is_run_end_encoded(name: &str) -> bool {
+    [
+        RESERVED_COL_NAME_FILE,
+        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
+    ]
+    .contains(&name)
 }
 
 /// Makes the planned source available to the join's logical plan.

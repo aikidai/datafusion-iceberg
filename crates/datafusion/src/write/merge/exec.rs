@@ -47,7 +47,10 @@ use datafusion::physical_plan::{
 };
 use futures::TryStreamExt;
 use iceberg::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, schema_to_arrow_schema};
-use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS};
+use iceberg::metadata_columns::{
+    RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, schema_with_row_lineage,
+};
+use iceberg::spec::{FormatVersion, SchemaRef};
 use iceberg::table::Table;
 use iceberg::writer::IcebergWriterBuilder;
 
@@ -90,6 +93,9 @@ impl RowOp {
 ///
 /// The input has the table's columns holding the merged values, then `_file` and
 /// `_pos`, which identify the target row and are null for inserted rows, then [`OP_COLUMN`].
+/// If the merge can move rows of a format version 3 table to new files, `_row_id` and
+/// `_last_updated_sequence_number` follow the table's columns, null where the commit
+/// assigns them.
 /// Every row of a target file must reach one task, sorted by `_file`, `_pos` and
 /// descending operation. DataFusion's physical optimizer enforces this, and
 /// execution fails without it.
@@ -107,7 +113,8 @@ pub struct IcebergMergeWriteExec {
     table: Table,
     input: Arc<dyn ExecutionPlan>,
     rewrites: bool,
-    table_schema: ArrowSchemaRef,
+    file_schema: SchemaRef,
+    row_schema: ArrowSchemaRef,
     plan_properties: Arc<PlanProperties>,
 }
 
@@ -119,10 +126,15 @@ impl IcebergMergeWriteExec {
         input: Arc<dyn ExecutionPlan>,
         rewrites: bool,
     ) -> Result<Self> {
-        let table_schema = schema_to_arrow_schema(table.metadata().current_schema())
-            .map_err(to_datafusion_error)?;
+        let mut file_schema = table.metadata().current_schema().clone();
+        if rewrites && table.metadata().format_version() >= FormatVersion::V3 {
+            let schema = schema_with_row_lineage(&file_schema);
+            file_schema = Arc::new(schema.map_err(to_datafusion_error)?);
+        }
+        let row_schema =
+            schema_to_arrow_schema(&file_schema).map_err(to_datafusion_error)?;
         let input_schema = input.schema();
-        let expected = table_schema
+        let expected = row_schema
             .fields()
             .iter()
             .map(|field| (field.name().as_str(), field.data_type()))
@@ -153,7 +165,8 @@ impl IcebergMergeWriteExec {
             table,
             input,
             rewrites,
-            table_schema: Arc::new(table_schema),
+            file_schema,
+            row_schema: Arc::new(row_schema),
             plan_properties,
         })
     }
@@ -173,7 +186,7 @@ impl IcebergMergeWriteExec {
 
     /// The `_file`, `_pos` and operation columns.
     fn key_columns(&self) -> [Arc<dyn PhysicalExpr>; 3] {
-        let first = self.table_schema.fields().len();
+        let first = self.row_schema.fields().len();
         [
             Arc::new(Column::new(RESERVED_COL_NAME_FILE, first)),
             Arc::new(Column::new(RESERVED_COL_NAME_POS, first + 1)),
@@ -275,9 +288,9 @@ impl ExecutionPlan for IcebergMergeWriteExec {
         let mut input = self.input.execute(partition, Arc::clone(&context))?;
         let mut task = MergeTask::new(
             RowWriter::try_new(
-                task_writer(&self.table, true)?,
+                task_writer(&self.table, Arc::clone(&self.file_schema), true)?,
                 &self.table,
-                Arc::clone(&self.table_schema),
+                Arc::clone(&self.row_schema),
             )?,
             MemoryConsumer::new(format!("IcebergMergeWriteExec[{partition}]"))
                 .register(context.memory_pool()),
@@ -296,10 +309,10 @@ impl ExecutionPlan for IcebergMergeWriteExec {
     }
 }
 
-/// Writes merged rows after checking them against the table's schema.
+/// Writes merged rows after checking them against the schema of the data files.
 struct RowWriter<B: IcebergWriterBuilder> {
     writer: TaskWriter<B>,
-    table_schema: ArrowSchemaRef,
+    row_schema: ArrowSchemaRef,
     partition: Option<(PartitionExpr, ArrowSchemaRef)>,
 }
 
@@ -307,7 +320,7 @@ impl<B: IcebergWriterBuilder> RowWriter<B> {
     fn try_new(
         writer: TaskWriter<B>,
         table: &Table,
-        table_schema: ArrowSchemaRef,
+        row_schema: ArrowSchemaRef,
     ) -> Result<Self> {
         let metadata = table.metadata();
         let spec = metadata.default_partition_spec();
@@ -318,16 +331,16 @@ impl<B: IcebergWriterBuilder> RowWriter<B> {
                 PartitionExpr::try_new(spec.clone(), metadata.current_schema().clone())?;
             let field = Arc::new(Field::new(
                 PROJECTED_PARTITION_VALUE_COLUMN,
-                expr.data_type(&table_schema)?,
+                expr.data_type(&row_schema)?,
                 false,
             ));
-            let fields = table_schema.fields().iter().cloned().chain([field]);
+            let fields = row_schema.fields().iter().cloned().chain([field]);
             let schema = ArrowSchema::new(fields.collect::<Vec<_>>());
             Some((expr, Arc::new(schema)))
         };
         Ok(Self {
             writer,
-            table_schema,
+            row_schema,
             partition,
         })
     }
@@ -337,10 +350,8 @@ impl<B: IcebergWriterBuilder> RowWriter<B> {
             return Ok(());
         }
         // Fails on a null in a required column.
-        let mut rows = RecordBatch::try_new(
-            Arc::clone(&self.table_schema),
-            rows.columns().to_vec(),
-        )?;
+        let mut rows =
+            RecordBatch::try_new(Arc::clone(&self.row_schema), rows.columns().to_vec())?;
         if let Some((expr, schema)) = &self.partition {
             let values = expr.evaluate(&rows)?.into_array(rows.num_rows())?;
             let mut columns = rows.columns().to_vec();
@@ -380,7 +391,7 @@ impl<B: IcebergWriterBuilder> MergeTask<B> {
     }
 
     async fn process(&mut self, batch: &RecordBatch) -> Result<()> {
-        let columns = self.writer.table_schema.fields().len();
+        let columns = self.writer.row_schema.fields().len();
         let rows = batch.project(&(0..columns).collect::<Vec<_>>())?;
         let files = batch.column(columns).as_string::<i32>();
         let positions = batch.column(columns + 1).as_primitive::<Int64Type>();

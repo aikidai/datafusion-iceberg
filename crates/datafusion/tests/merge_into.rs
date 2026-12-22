@@ -33,9 +33,7 @@ use datafusion::logical_expr::dml::{
 use datafusion::logical_expr::{col, lit};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use iceberg::TableIdent;
-use iceberg::spec::{
-    FormatVersion, NestedField, Operation, PrimitiveType, Schema, Transform, Type,
-};
+use iceberg::spec::{NestedField, Operation, PrimitiveType, Schema, Transform, Type};
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
 };
@@ -622,38 +620,6 @@ async fn rejects_subqueries_in_clauses() -> TestResult {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("subqueries"), "{error}");
-    Ok(())
-}
-
-/// Rewriting a file of a V3 table would lose its rows' lineage, so only inserts work.
-#[tokio::test]
-async fn only_inserts_into_v3_tables() -> TestResult {
-    let fixtures = FixtureCatalog::try_new().await?;
-    let schema = Schema::builder()
-        .with_fields(vec![
-            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-            NestedField::optional(2, "v", Type::Primitive(PrimitiveType::Int)).into(),
-        ])
-        .build()?;
-    let creation = iceberg::TableCreation::builder()
-        .name("t".to_string())
-        .schema(schema)
-        .format_version(FormatVersion::V3)
-        .build();
-    let namespace = iceberg::NamespaceIdent::new("ns".to_string());
-    let catalog = fixtures.catalog();
-    catalog
-        .create_namespace(&namespace, Default::default())
-        .await?;
-    catalog.create_table(&namespace, creation).await?;
-    let ctx = session(&fixtures, 2).await?;
-    let insert = "USING (VALUES (1, 10)) AS s(id, v) ON t.id = s.id
-                  WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)";
-    assert_eq!(merge(&ctx, insert).await?, 1);
-    let error = merge(&ctx, &format!("{insert} WHEN MATCHED THEN DELETE"))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("row lineage"), "{error}");
     Ok(())
 }
 
