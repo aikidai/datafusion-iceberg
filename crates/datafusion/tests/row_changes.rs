@@ -29,7 +29,9 @@ use datafusion::datasource::sink::DataSinkExec;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::physical_plan::{
+    ExecutionPlan, StatisticsArgs, StatisticsContext, collect, displayable,
+};
 use futures::TryStreamExt;
 use iceberg::arrow::{
     ArrowReaderOptions, arrow_schema_to_schema, schema_to_arrow_schema,
@@ -999,6 +1001,94 @@ async fn reads_only_files_that_may_match() -> TestResult {
             let kept = table.data_files().await?.intersection(&before).count();
             assert_eq!(kept, if mode == COPY_ON_WRITE { 2 } else { 3 }, "{text}");
             assert_eq!(table.rows().await?.len(), 5);
+        }
+    }
+    Ok(())
+}
+
+/// Every way to read or count rows leaves out those that deletion vectors and position
+/// delete files delete.
+#[tokio::test]
+async fn all_scan_paths_apply_deletes() -> TestResult {
+    let ids: Vec<i32> = (0..200).collect();
+    let values: Vec<i32> = ids.iter().map(|id| id / 100).collect();
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int32Array::from(ids)) as ArrayRef, false),
+        ("v", Arc::new(Int32Array::from(values)) as ArrayRef, true),
+    ])?;
+    for (position_deletes, vectors) in [(true, false), (false, true), (true, true)] {
+        let (table, mut fixture) =
+            TestTable::build(FormatVersion::V2, false, MERGE_ON_READ).await?;
+        let files = fixture
+            .append()
+            .file(batch.slice(0, 100))
+            .file(batch.slice(100, 100))
+            .commit()
+            .await?;
+        let mut live: Vec<i32> = (0..200).collect();
+        if position_deletes {
+            let deleted: Vec<_> = (0..95).map(|pos| (&files[0], pos)).collect();
+            fixture.delete_positions(&deleted).await?;
+            live.retain(|id| *id >= 95);
+        }
+        if vectors {
+            table.upgrade().await?;
+            table.run("DELETE FROM t WHERE id > 101").await?;
+            live.retain(|id| *id <= 101);
+        }
+        let count = |keep: &dyn Fn(i32) -> bool| {
+            live.iter().filter(|id| keep(**id)).count() as i64
+        };
+        for eager in [false, true] {
+            for partitions in [1, 4] {
+                for set in [
+                    format!("SET iceberg.execution.eager_file_planning = {eager}"),
+                    format!("SET datafusion.execution.target_partitions = {partitions}"),
+                ] {
+                    table.ctx.sql(&set).await?;
+                }
+                let capped = |n: i64| (live.len() as i64).min(n);
+                for (query, expected) in [
+                    ("SELECT count(*) FROM t", count(&|_| true)),
+                    ("SELECT count(1) FROM t", count(&|_| true)),
+                    ("SELECT count(id) FROM t", count(&|_| true)),
+                    ("SELECT count(DISTINCT id) FROM t", count(&|_| true)),
+                    (
+                        "SELECT count(*) FROM t WHERE id >= 90",
+                        count(&|id| id >= 90),
+                    ),
+                    ("SELECT count(*) FROM t WHERE id < 90", count(&|id| id < 90)),
+                    ("SELECT count(*) FROM t WHERE v = 1", count(&|id| id >= 100)),
+                    (
+                        "SELECT count(*) FROM (SELECT * FROM t LIMIT 50)",
+                        capped(50),
+                    ),
+                    (
+                        "SELECT count(*) FROM (SELECT v FROM t WHERE v = 0 LIMIT 50)",
+                        count(&|id| id < 100).min(50),
+                    ),
+                    (
+                        "SELECT count(*) FROM (SELECT id FROM t LIMIT 150 OFFSET 3)",
+                        (count(&|_| true) - 3).min(150),
+                    ),
+                    ("SELECT CAST(min(id) AS BIGINT) FROM t", i64::from(live[0])),
+                    (
+                        "SELECT CAST(max(id) AS BIGINT) FROM t",
+                        i64::from(live[live.len() - 1]),
+                    ),
+                ] {
+                    let context = format!(
+                        "{query}: {position_deletes} {vectors} {eager} {partitions}"
+                    );
+                    assert_eq!(table.count(query).await?, expected, "{context}");
+                }
+                let scan = table.plan("SELECT id FROM t").await?;
+                let rows = StatisticsContext::new()
+                    .compute_arc(&scan, &StatisticsArgs::new())?
+                    .num_rows;
+                assert_eq!(rows.is_exact(), Some(false), "{rows:?}");
+                assert!(rows.get_value() >= Some(&live.len()), "{rows:?}");
+            }
         }
     }
     Ok(())
