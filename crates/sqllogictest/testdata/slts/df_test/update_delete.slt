@@ -79,6 +79,17 @@ DELETE FROM default.default.changed_table WHERE id IN (SELECT id FROM default.de
 statement error
 UPDATE default.default.changed_table SET missing = 1
 
+statement error DELETE doesn't support TABLESAMPLE
+DELETE FROM default.default.changed_table TABLESAMPLE (10 PERCENT)
+
+statement error UPDATE sets column score more than once
+UPDATE default.default.changed_table SET score = 1, SCORE = 2
+
+query I
+DELETE FROM default.default.changed_table WHERE coalesce(score, 0) = 0 AND id > 40
+----
+0
+
 query I
 DELETE FROM default.default.changed_table
 ----

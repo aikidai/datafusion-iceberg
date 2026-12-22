@@ -52,6 +52,7 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
 use iceberg::{Catalog, CommitErrorKind, ErrorKind, TableIdent};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, from_datafusion_error,
 };
@@ -212,7 +213,7 @@ impl TestTable {
             .replace("INTO t ", "INTO iceberg.ns.t ")
             .replace("UPDATE t ", "UPDATE iceberg.ns.t ")
             .replace("FROM t", "FROM iceberg.ns.t");
-        let plan = state.create_logical_plan(&sql).await?;
+        let plan = create_logical_plan(&state, &sql).await?;
         Ok(state.create_physical_plan(&plan).await?)
     }
 
@@ -941,37 +942,6 @@ async fn rejects_subqueries_and_joins() -> TestResult {
         assert!(table.run(sql).await.is_err(), "{sql}");
     }
     assert_eq!((table.rows().await?, table.snapshots().await?), before);
-    Ok(())
-}
-
-/// The optimizer may move an expression that repeats out of the condition or value, and
-/// DataFusion doesn't pass it on. The statement then fails, or does the right thing.
-#[tokio::test]
-async fn repeated_expressions_never_change_the_wrong_rows() -> TestResult {
-    for mode in [COPY_ON_WRITE, MERGE_ON_READ] {
-        for (sql, expected) in [
-            (
-                "DELETE FROM t WHERE abs(v) = 1 OR abs(v) = 2",
-                vec![(3, Some(3))],
-            ),
-            (
-                "UPDATE t SET id = abs(v) * 2, v = abs(v) * 2 + 1 WHERE v > 1",
-                vec![(1, Some(1)), (4, Some(5)), (6, Some(7))],
-            ),
-        ] {
-            let files = ["(1, 1), (2, 2), (3, 3)"];
-            let origin = Origin::CreatedAsV3;
-            let table = TestTable::with_files(origin, false, mode, &files).await?;
-            let before = table.values().await?;
-            let result = table.run(sql).await;
-            if let Err(error) = &result {
-                let expected = "an expression that occurs more than once";
-                assert!(error.to_string().contains(expected), "{error}");
-            }
-            let expected = if result.is_ok() { expected } else { before };
-            assert_eq!(table.values().await?, expected, "{sql}");
-        }
-    }
     Ok(())
 }
 

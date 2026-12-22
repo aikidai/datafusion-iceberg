@@ -89,6 +89,9 @@ impl RowOp {
     }
 }
 
+/// The type of the `_file` column. Rows share the text of their path.
+pub(crate) const FILE_TYPE: DataType = DataType::Utf8View;
+
 /// How a statement changes rows of existing data files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowChanges {
@@ -162,7 +165,7 @@ impl IcebergMergeWriteExec {
             .iter()
             .map(|field| (field.name().as_str(), field.data_type()))
             .chain([
-                (RESERVED_COL_NAME_FILE, &DataType::Utf8),
+                (RESERVED_COL_NAME_FILE, &FILE_TYPE),
                 (RESERVED_COL_NAME_POS, &DataType::Int64),
                 (OP_COLUMN, &DataType::Int8),
             ]);
@@ -433,7 +436,7 @@ impl<B: IcebergWriterBuilder> MergeTask<B> {
     async fn process(&mut self, batch: &RecordBatch) -> Result<()> {
         let columns = self.writer.row_schema.fields().len();
         let rows = batch.project(&(0..columns).collect::<Vec<_>>())?;
-        let files = batch.column(columns).as_string::<i32>();
+        let files = batch.column(columns).as_string_view();
         let positions = batch.column(columns + 1).as_primitive::<Int64Type>();
         let ops = batch.column(columns + 2).as_primitive::<Int8Type>();
 

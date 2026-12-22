@@ -113,14 +113,30 @@ Unknown modes fail during planning.
 
 ## Row changes
 
-`MERGE INTO`, `UPDATE` and `DELETE` rewrite the data files with changed rows. On
-format version 3 tables, set `write.merge.mode`, `write.update.mode` or
-`write.delete.mode` to `merge-on-read` to mark the old rows as deleted and write only
-the new ones. Version 2 tables are always rewritten.
+`MERGE INTO` runs like any other statement. `UPDATE` and `DELETE` must be planned with
+`iceberg_datafusion::sql::create_logical_plan` (feature `sql`, on by default):
 
-A statement fails with `CommitErrorKind::StaleSnapshot` if another commit changed the
-table since it was planned. Use `from_datafusion_error` to recognize that error, and run
-the statement again. Subqueries in `UPDATE` and `DELETE` aren't supported.
+```rust
+let plan = create_logical_plan(&ctx.state(), "DELETE FROM sales.orders WHERE id = 7").await?;
+let result = ctx.execute_logical_plan(plan).await?.collect().await?;
+```
+
+`SessionContext::sql` refuses them, because DataFusion's planner ignores parts of these
+statements, such as `TABLESAMPLE`, and doesn't tell the table. `create_logical_plan`
+refuses what can't be honored in full: subqueries, parameters, volatile functions in
+`WHERE`, fields of a struct in `SET`, an alias in `DELETE`, `LIMIT`, `RETURNING`, `FROM`,
+`USING` and joins. For a plan that wasn't made from SQL, use `prepare_row_changes`.
+
+These statements rewrite the data files with changed rows. On format version 3 tables, set
+`write.merge.mode`, `write.update.mode` or `write.delete.mode` to `merge-on-read` to mark
+the old rows as deleted and write only the new ones. Version 2 tables are always
+rewritten. A `DELETE` of all rows removes the files without reading them. In merge-on-read
+mode, the positions of all changed rows are held in memory until the commit, 8 bytes each.
+
+If the table changed since the statement was planned, nothing is committed and
+`from_datafusion_error` returns an error of kind `ErrorKind::Commit`: `StaleSnapshot`,
+`Conflict`, `PartitionSpecChanged` or `TableReplaced`. Plan the statement again. Only after
+`StateUnknown` may the change have been committed.
 
 ## Run scans in other processes
 

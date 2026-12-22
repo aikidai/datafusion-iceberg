@@ -16,12 +16,16 @@
 // under the License.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use datafusion::catalog::CatalogProvider;
+use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_sqllogictest::DataFusion;
+use datafusion_sqllogictest::{
+    DFColumnType, DFOutput, DFSqlLogicTestError, convert_batches, convert_schema_to_types,
+};
 use iceberg::encryption::kms::MemoryKmsClientFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{
@@ -29,11 +33,12 @@ use iceberg::spec::{
     UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
 };
 use iceberg_datafusion_test_tools::{FixtureTable, create_taxi_table};
-use indicatif::ProgressBar;
+use sqllogictest::DBOutput;
 
 use crate::engine::{DatafusionCatalogConfig, EngineRunner, run_slt_with_runner};
 use crate::error::Result;
@@ -41,7 +46,6 @@ use crate::error::Result;
 const TEST_MASTER_KEY_ID: &str = "test-master-key";
 
 pub struct DataFusionEngine {
-    test_data_path: PathBuf,
     session_context: SessionContext,
     /// Keeps the files of the `taxi` table, if the schedule asked for it.
     _taxi: Option<FixtureTable>,
@@ -51,21 +55,56 @@ pub struct DataFusionEngine {
 impl EngineRunner for DataFusionEngine {
     async fn run_slt_file(&mut self, path: &Path) -> Result<()> {
         let ctx = self.session_context.clone();
-        let testdata = self.test_data_path.clone();
 
         let runner = sqllogictest::Runner::new({
             move || {
-                let ctx = ctx.clone();
-                let testdata = testdata.clone();
-                async move {
-                    // Everything here is owned; no `self` capture.
-                    Ok(DataFusion::new(ctx, testdata, ProgressBar::new(100)))
-                }
+                let session = Session { ctx: ctx.clone() };
+                async move { Ok(session) }
             }
         });
 
         run_slt_with_runner(runner, path).await
     }
+}
+
+/// Runs statements as datafusion-sqllogictest does, but plans them with
+/// [`create_logical_plan`], which `UPDATE` and `DELETE` need.
+struct Session {
+    ctx: SessionContext,
+}
+
+#[async_trait::async_trait]
+impl sqllogictest::AsyncDB for Session {
+    type Error = DFSqlLogicTestError;
+    type ColumnType = DFColumnType;
+
+    async fn run(
+        &mut self,
+        sql: &str,
+    ) -> std::result::Result<DFOutput, DFSqlLogicTestError> {
+        let plan = create_logical_plan(&self.ctx.state(), sql).await?;
+        let rows = self.ctx.execute_logical_plan(plan).await?;
+        let task_ctx = Arc::new(rows.task_ctx());
+        let plan = rows.create_physical_plan().await?;
+        let schema = plan.schema();
+        let types = convert_schema_to_types(schema.fields());
+        let batches = collect(plan, task_ctx).await?;
+        let rows = convert_batches(&schema, batches, false)?;
+        if rows.is_empty() && types.is_empty() {
+            return Ok(DBOutput::StatementComplete(0));
+        }
+        Ok(DBOutput::Rows { types, rows })
+    }
+
+    fn engine_name(&self) -> &str {
+        "DataFusion"
+    }
+
+    async fn sleep(duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+
+    async fn shutdown(&mut self) {}
 }
 
 impl DataFusionEngine {
@@ -89,7 +128,6 @@ impl DataFusionEngine {
         };
 
         Ok(Self {
-            test_data_path: PathBuf::from("testdata"),
             session_context: ctx,
             _taxi: taxi,
         })

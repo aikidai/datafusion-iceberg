@@ -327,6 +327,14 @@ pub(crate) async fn live_deletion_vector_sizes(
         .collect())
 }
 
+/// Whether the current snapshot of `table` has position or equality delete files.
+pub(crate) async fn has_delete_files(table: &Table) -> Result<bool> {
+    let files = live_files_in(table, ManifestContentType::Deletes, |_| true).await?;
+    Ok(files
+        .iter()
+        .any(|file| file.file_format() != DataFileFormat::Puffin))
+}
+
 /// The data or delete files in the current snapshot of `table`, from the manifests
 /// `include` accepts.
 async fn live_files_in(

@@ -34,8 +34,9 @@ use datafusion::error::Result;
 use datafusion::logical_expr::dml::{
     InsertOp, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
 };
-use datafusion::logical_expr::utils::conjunction;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, lit};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
@@ -47,8 +48,11 @@ use crate::read::{
     LazyFileScanTaskProvider,
 };
 use crate::table_provider::column_defaults::column_defaults;
-use crate::write::commit::{IcebergCommitSink, check_one_partition_spec};
+use crate::write::commit::{
+    IcebergCommitSink, check_one_partition_spec, has_delete_files,
+};
 use crate::write::exec::IcebergWriteExec;
+use crate::write::merge::delete_all::plan_delete_all;
 use crate::write::merge::plan::{Merge, plan_merge};
 use crate::write::project::project_with_partition;
 use crate::{IcebergDataFusionConfig, OverwriteMode, to_datafusion_error};
@@ -175,25 +179,37 @@ impl IcebergTableProvider {
         }
     }
 
-    /// Plans `action` on the rows for which all `filters` are true.
-    async fn change_rows(
+    /// Plans the update or deletion `action` of the rows for which `condition` is true.
+    pub(crate) async fn change_rows(
         &self,
         state: &dyn Session,
-        filters: Vec<Expr>,
+        condition: Option<Expr>,
         action: MergeIntoAction,
-        mode_property: &'static str,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (catalog, table) = self.resolve_for_write().await?;
+        let schema = Arc::new(self.schema.as_ref().clone().to_dfschema()?);
+        let condition = condition
+            .map(|condition| simplify(state, condition, &schema))
+            .transpose()?
+            .filter(|condition| *condition != lit(true));
+        let deletes = matches!(action, MergeIntoAction::Delete);
+        if deletes && condition.is_none() && !has_delete_files(&table).await? {
+            return Ok(plan_delete_all(table, catalog));
+        }
         let merge = Merge {
             source: None,
-            schema: Arc::new(self.schema.as_ref().clone().to_dfschema()?),
+            schema,
             clauses: vec![MergeIntoClause {
                 kind: MergeIntoClauseKind::Matched,
-                predicate: conjunction(filters),
+                predicate: condition,
                 action,
             }],
             column_defaults: HashMap::new(),
-            mode_property,
+            mode_property: if deletes {
+                "write.delete.mode"
+            } else {
+                "write.update.mode"
+            },
         };
         plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
     }
@@ -336,24 +352,40 @@ impl TableProvider for IcebergTableProvider {
 
     async fn delete_from(
         &self,
-        state: &dyn Session,
-        filters: Vec<Expr>,
+        _state: &dyn Session,
+        _filters: Vec<Expr>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let action = MergeIntoAction::Delete;
-        self.change_rows(state, filters, action, "write.delete.mode")
-            .await
+        refuse_unprepared()
     }
 
     async fn update(
         &self,
-        state: &dyn Session,
-        assignments: Vec<(String, Expr)>,
-        filters: Vec<Expr>,
+        _state: &dyn Session,
+        _assignments: Vec<(String, Expr)>,
+        _filters: Vec<Expr>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let action = MergeIntoAction::Update(assignments);
-        self.change_rows(state, filters, action, "write.update.mode")
-            .await
+        refuse_unprepared()
     }
+}
+
+/// DataFusion passes neither all parts of the statement nor a sign that it left some out.
+fn refuse_unprepared() -> Result<Arc<dyn ExecutionPlan>> {
+    not_impl_err!(
+        "UPDATE and DELETE on an Iceberg table must be planned with \
+         iceberg_datafusion::sql::create_logical_plan"
+    )
+}
+
+/// Undoes the casts of type coercion among others, as files can't be skipped by those.
+fn simplify(state: &dyn Session, condition: Expr, schema: &DFSchemaRef) -> Result<Expr> {
+    let context = SimplifyContext::builder()
+        .with_config_options(Arc::clone(state.config().options()))
+        .with_schema(Arc::clone(schema))
+        .with_query_execution_start_time(
+            state.execution_props().query_execution_start_time,
+        )
+        .build();
+    ExprSimplifier::new(context).simplify(condition)
 }
 
 /// What a scan's filters may leave out. Neither has to leave out everything that doesn't

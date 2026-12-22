@@ -34,6 +34,7 @@ use datafusion::error::Result;
 use datafusion::logical_expr::dml::{
     MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
 };
+use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
     Case, Expr, LogicalPlan, LogicalPlanBuilder, TableProviderFilterPushDown, lit,
 };
@@ -50,16 +51,15 @@ use iceberg::metadata_columns::{
 use iceberg::spec::FormatVersion;
 use iceberg::table::Table;
 
-use super::exec::{IcebergMergeWriteExec, OP_COLUMN, RowChanges, RowOp};
+use super::exec::{FILE_TYPE, IcebergMergeWriteExec, OP_COLUMN, RowChanges, RowOp};
 use super::sink::IcebergMergeSink;
+use crate::read::convert_filters_to_predicate;
 use crate::table_provider::provider::{ScanFilters, scan_table};
 
 const TARGET: &str = "__merge_target";
 const SOURCE: &str = "__merge_source";
 const SOURCE_PRESENT: &str = "__present";
 const CLAUSE: &str = "__merge_clause";
-/// DataFusion computes a repeated expression in a projection that it doesn't pass on.
-const SHARED_EXPR_PREFIX: &str = "__common_expr_";
 
 /// The parts of a `MERGE INTO`, as DataFusion hands them to
 /// [`TableProvider::merge_into`], or an `UPDATE` or `DELETE` as a merge without a source.
@@ -210,7 +210,6 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
         }
     }
     let mut has_subquery = false;
-    let mut has_shared_expr = false;
     let exprs = merge.clauses.iter().flat_map(|clause| {
         let values: Vec<&Expr> = match &clause.action {
             MergeIntoAction::Update(assignments) => {
@@ -232,17 +231,6 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
                     | Expr::SetComparison(_)
             ))
         })?;
-        has_shared_expr |= merge.source.is_none()
-            && expr
-                .column_refs()
-                .iter()
-                .any(|column| column.name.starts_with(SHARED_EXPR_PREFIX));
-    }
-    if has_shared_expr {
-        return not_impl_err!(
-            "UPDATE and DELETE don't support an expression that occurs more than once, \
-             unless the optimizer rule common_sub_expression_eliminate is removed"
-        );
     }
     if has_subquery {
         return not_impl_err!(
@@ -301,7 +289,7 @@ fn logical_plan(
     let clause = match merge.single_clause() {
         // Evaluated only once, because a volatile condition may differ the next time.
         Some(_) if row_filter.is_some() => lit(0_i32),
-        Some(_) => resolver.first_clause(&merge.clauses, |_| true)?,
+        Some(clause) => resolver.single_clause(clause)?,
         None => resolver.clause(&merge.clauses, insert_only)?,
     };
     let columns: Vec<Expr> = joined
@@ -353,7 +341,7 @@ fn logical_plan(
         vec![]
     };
     let (file, pos) = if insert_only {
-        (null(&DataType::Utf8)?, null(&DataType::Int64)?)
+        (null(&FILE_TYPE)?, null(&DataType::Int64)?)
     } else {
         (
             target_column(RESERVED_COL_NAME_FILE),
@@ -486,6 +474,19 @@ impl Resolver<'_> {
         Ok(case(branches, null(&DataType::Int32)?))
     }
 
+    /// Clause 0 if its condition holds, or null. Its parts are nested, those a scan
+    /// filters by first, so that they fail only on rows for which a query would.
+    fn single_clause(&self, clause: &MergeIntoClause) -> Result<Expr> {
+        let mut parts = clause.predicate.as_ref().map_or(vec![], split_conjunction);
+        parts.sort_by_key(|part| {
+            convert_filters_to_predicate(std::slice::from_ref(part)).is_none()
+        });
+        parts.into_iter().rev().try_fold(lit(0_i32), |then, part| {
+            let part = self.resolve(part, false)?;
+            Ok(case([(part, then)], null(&DataType::Int32)?))
+        })
+    }
+
     /// The index of the clause that applies to a joined row, or null.
     fn clause(&self, clauses: &[MergeIntoClause], insert_only: bool) -> Result<Expr> {
         let first = |applies: fn(MergeIntoClauseKind) -> bool| {
@@ -602,7 +603,7 @@ struct MergeTarget {
 impl MergeTarget {
     fn new(table: Table, target_schema: &ArrowSchema) -> Self {
         let mut metadata_columns = vec![
-            Field::new(RESERVED_COL_NAME_FILE, DataType::Utf8, false),
+            Field::new(RESERVED_COL_NAME_FILE, FILE_TYPE, false),
             Field::new(RESERVED_COL_NAME_POS, DataType::Int64, false),
         ];
         if has_row_lineage(&table) {
@@ -646,12 +647,14 @@ impl TableProvider for MergeTarget {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let fields = self.schema.fields().iter().map(|field| {
-            if !is_run_end_encoded(field.name()) {
-                return Arc::clone(field);
-            }
+            let values = match field.name().as_str() {
+                RESERVED_COL_NAME_FILE => DataType::Utf8,
+                RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER => DataType::Int64,
+                _ => return Arc::clone(field),
+            };
             let encoded = DataType::RunEndEncoded(
                 Arc::new(Field::new("run_ends", DataType::Int32, false)),
-                Arc::new(Field::new("values", field.data_type().clone(), true)),
+                Arc::new(Field::new("values", values, true)),
             );
             Arc::new(field.as_ref().clone().with_data_type(encoded))
         });
@@ -671,13 +674,13 @@ impl TableProvider for MergeTarget {
         )
         .await?;
         let output = scan.schema();
-        if !output.fields().iter().any(|f| is_run_end_encoded(f.name())) {
+        if !output.fields().iter().any(|f| is_run_end_encoded(f)) {
             return Ok(scan);
         }
         let exprs = output.fields().iter().enumerate().map(|(index, field)| {
             let column: Arc<dyn PhysicalExpr> =
                 Arc::new(PhysicalColumn::new(field.name(), index));
-            let expr = if is_run_end_encoded(field.name()) {
+            let expr = if is_run_end_encoded(field) {
                 let decoded = self.schema.field_with_name(field.name())?.data_type();
                 cast(column, &output, decoded.clone())?
             } else {
@@ -699,13 +702,8 @@ impl TableProvider for MergeTarget {
     }
 }
 
-/// Whether Iceberg's reader returns metadata column `name` run-end encoded.
-fn is_run_end_encoded(name: &str) -> bool {
-    [
-        RESERVED_COL_NAME_FILE,
-        RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-    ]
-    .contains(&name)
+fn is_run_end_encoded(field: &Field) -> bool {
+    matches!(field.data_type(), DataType::RunEndEncoded(..))
 }
 
 /// Makes the planned source available to the join's logical plan.
