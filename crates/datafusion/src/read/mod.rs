@@ -23,5 +23,6 @@ pub use file_scan_task_provider::{
     EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderBuilder,
     FileScanTaskProviderContext, LazyFileScanTaskProvider,
 };
+pub(crate) use predicate::convert_filters_for_schema;
 pub use predicate::convert_filters_to_predicate;
 pub use scan::{IcebergDataSource, IcebergDataSourceBuilder};

@@ -40,7 +40,7 @@ use uuid::Uuid;
 use super::eager::EagerFileScanTaskProvider;
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
 use crate::IcebergDataFusionConfig;
-use crate::read::convert_filters_to_predicate;
+use crate::read::convert_filters_for_schema;
 use crate::to_datafusion_error;
 
 /// Snapshot summary field from the spec's "Optional Snapshot Summary Fields".
@@ -269,7 +269,9 @@ impl FileScanTaskProviderBuilder {
     /// Pushes down supported parts of DataFusion filters. The caller must still
     /// apply the original filters, as unsupported parts are omitted.
     pub fn with_filters(self, filters: &[Expr]) -> Self {
-        self.with_predicate(convert_filters_to_predicate(filters))
+        let schema = self.table.metadata().current_schema();
+        let predicate = convert_filters_for_schema(filters, schema);
+        self.with_predicate(predicate)
     }
 
     /// With `true`, uses the filters only to prune files, and reads all rows of the rest.
