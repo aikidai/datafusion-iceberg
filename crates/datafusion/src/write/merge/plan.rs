@@ -110,15 +110,6 @@ fn changes_target(clause: &MergeIntoClause) -> bool {
 
 fn validate(table: &Table, target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
     let metadata = table.metadata();
-    let current =
-        schema_to_arrow_schema(metadata.current_schema()).map_err(to_datafusion_error)?;
-    if current != *target_schema {
-        return plan_err!(
-            "The schema of {} changed while the merge was being planned; \
-             run the statement again",
-            table.identifier()
-        );
-    }
     for field in target_schema.fields() {
         let name = field.name().as_str();
         if is_metadata_column_name(name) || [OP_COLUMN, CLAUSE].contains(&name) {

@@ -23,7 +23,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{DFSchemaRef, exec_datafusion_err, exec_err, not_impl_err};
+use datafusion::common::{
+    DFSchemaRef, exec_datafusion_err, exec_err, not_impl_err, plan_err,
+};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -66,6 +68,12 @@ pub enum IcebergTableSource {
         catalog: Arc<dyn Catalog>,
         ident: TableIdent,
     },
+    /// Each scan or insert uses the supplied metadata, and inserts commit through the
+    /// catalog.
+    Pinned {
+        catalog: Arc<dyn Catalog>,
+        table: Table,
+    },
     /// Reads the supplied metadata, optionally at a specific snapshot.
     Static {
         table: Table,
@@ -96,6 +104,18 @@ impl IcebergTableProvider {
             .map_err(to_datafusion_error)?;
         Ok(Self {
             source: IcebergTableSource::Catalog { catalog, ident },
+            schema: Arc::new(schema),
+        })
+    }
+
+    /// Opens a loaded table for one statement. All its scans, also those of scalar
+    /// subqueries, read the current snapshot of `table`, and an overwrite or merge
+    /// fails if another commit has replaced it. The provider never refreshes.
+    pub fn pinned(catalog: Arc<dyn Catalog>, table: Table) -> Result<Self> {
+        let schema = schema_to_arrow_schema(table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        Ok(Self {
+            source: IcebergTableSource::Pinned { catalog, table },
             schema: Arc::new(schema),
         })
     }
@@ -139,10 +159,34 @@ impl IcebergTableProvider {
                     .map_err(to_datafusion_error)?;
                 Ok((table, None))
             }
+            IcebergTableSource::Pinned { table, .. } => Ok((table.clone(), None)),
             IcebergTableSource::Static { table, snapshot_id } => {
                 Ok((table.clone(), *snapshot_id))
             }
         }
+    }
+
+    /// The catalog to commit to and the table to write, whose schema is this
+    /// provider's.
+    async fn resolve_for_write(&self) -> Result<(Arc<dyn Catalog>, Table)> {
+        let (IcebergTableSource::Catalog { catalog, .. }
+        | IcebergTableSource::Pinned { catalog, .. }) = &self.source
+        else {
+            return not_impl_err!(
+                "Write operations are not supported on a detached Iceberg table"
+            );
+        };
+        let (table, _) = self.resolve().await?;
+        let current = schema_to_arrow_schema(table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        if current != *self.schema {
+            return plan_err!(
+                "The schema of {} changed while the statement was being planned; \
+                 run it again",
+                table.identifier()
+            );
+        }
+        Ok((Arc::clone(catalog), table))
     }
 }
 
@@ -189,11 +233,6 @@ impl TableProvider for IcebergTableProvider {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let IcebergTableSource::Catalog { catalog, ident } = &self.source else {
-            return not_impl_err!(
-                "Write operations are not supported on a detached Iceberg table"
-            );
-        };
         let overwrite = match insert_op {
             InsertOp::Append => false,
             InsertOp::Overwrite => true,
@@ -205,11 +244,7 @@ impl TableProvider for IcebergTableProvider {
             }
         };
 
-        // Load fresh table metadata from catalog
-        let table = catalog
-            .load_table(ident)
-            .await
-            .map_err(to_datafusion_error)?;
+        let (catalog, table) = self.resolve_for_write().await?;
         if overwrite {
             check_reads_current_snapshot(&input, &table)?;
         }
@@ -222,9 +257,7 @@ impl TableProvider for IcebergTableProvider {
 
         Ok(Arc::new(DataSinkExec::new(
             coalesce_partitions,
-            Arc::new(
-                IcebergCommitSink::new(table, catalog.clone()).with_overwrite(overwrite),
-            ),
+            Arc::new(IcebergCommitSink::new(table, catalog).with_overwrite(overwrite)),
             None,
         )))
     }
@@ -237,15 +270,7 @@ impl TableProvider for IcebergTableProvider {
         on: Expr,
         clauses: Vec<MergeIntoClause>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let IcebergTableSource::Catalog { catalog, ident } = &self.source else {
-            return not_impl_err!(
-                "Write operations are not supported on a detached Iceberg table"
-            );
-        };
-        let table = catalog
-            .load_table(ident)
-            .await
-            .map_err(to_datafusion_error)?;
+        let (catalog, table) = self.resolve_for_write().await?;
         check_reads_current_snapshot(&source, &table)?;
         let merge = Merge {
             source,
@@ -253,14 +278,7 @@ impl TableProvider for IcebergTableProvider {
             on,
             clauses,
         };
-        plan_merge(
-            state,
-            table,
-            Arc::clone(catalog),
-            Arc::clone(&self.schema),
-            merge,
-        )
-        .await
+        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
     }
 }
 
@@ -302,7 +320,7 @@ pub(crate) async fn scan_table(
 ///
 /// The files of the current snapshot are replaced, so an older scan would lose the
 /// rows committed in between. DataFusion plans uncorrelated scalar subqueries outside
-/// `input`, so their scans aren't checked.
+/// `input`, so their scans aren't checked. [`IcebergTableProvider::pinned`] covers them.
 fn check_reads_current_snapshot(
     input: &Arc<dyn ExecutionPlan>,
     table: &Table,

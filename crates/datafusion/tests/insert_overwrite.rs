@@ -294,6 +294,68 @@ async fn rejects_concurrent_commits() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// With a pinned provider, every scan of a statement reads the snapshot the overwrite
+/// replaces, also those of scalar subqueries. A commit since then makes it fail.
+#[tokio::test]
+async fn pins_a_statement_to_one_snapshot() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let mut table = create_table(&fixtures, false).await?;
+    table
+        .append()
+        .file(batch(&[1, 2], &[1, 2])?)
+        .commit()
+        .await?;
+    let ctx = session(&fixtures).await?;
+    let pinned = async || -> Result<(), Box<dyn Error>> {
+        ctx.deregister_table("t")?;
+        let provider =
+            IcebergTableProvider::pinned(fixtures.catalog(), reload(&table).await?)?;
+        ctx.register_table("t", Arc::new(provider))?;
+        Ok(())
+    };
+    let overwrite = "INSERT OVERWRITE t SELECT id, cat + 1 FROM t
+                     WHERE id <= (SELECT max(id) FROM t)";
+
+    pinned().await?;
+    query(&ctx, overwrite).await?;
+    insta::assert_snapshot!(rows(&ctx).await?, @r"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 2   |
+    | 2  | 3   |
+    +----+-----+
+    ");
+
+    pinned().await?;
+    query(&ctx, &format!("INSERT INTO {TABLE} VALUES (3, 3)")).await?;
+    for sql in [
+        overwrite,
+        "MERGE INTO t USING (SELECT max(id) AS id FROM t) AS s ON t.id = s.id
+         WHEN MATCHED THEN DELETE",
+    ] {
+        let error = query(&ctx, sql).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("IcebergError(PreconditionFailed)"),
+            "{sql}: {error}"
+        );
+    }
+    query(&ctx, "INSERT INTO t VALUES (4, 4)").await?;
+    insta::assert_snapshot!(rows(&ctx).await?, @r"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 2   |
+    | 2  | 3   |
+    | 3  | 3   |
+    | 4  | 4   |
+    +----+-----+
+    ");
+    Ok(())
+}
+
 /// An overwrite doesn't follow the table's name to a table created later.
 #[tokio::test]
 async fn rejects_a_recreated_table() -> Result<(), Box<dyn Error>> {

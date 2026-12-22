@@ -38,6 +38,7 @@ use iceberg::spec::{
     Literal, NestedField, PrimitiveLiteral, PrimitiveType, Schema, Struct, StructType,
     Transform, Type,
 };
+use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg_datafusion::write::IcebergWriteExec;
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use iceberg_datafusion_test_tools::{FixtureCatalog, IcebergTestHarness, display_schema};
@@ -1192,6 +1193,65 @@ async fn checks_required_columns_for_nulls() -> Result<(), Box<dyn Error>> {
             ");
         }
     }
+    Ok(())
+}
+
+/// Parquet takes the columns by position, so a different order must not reach it.
+#[tokio::test]
+async fn rejects_columns_in_another_order() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let int = || Type::Primitive(PrimitiveType::Int);
+    let table = fixtures
+        .table(
+            TableIdent::from_strs(["ns", "t"])?,
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "a", int()).into(),
+                    NestedField::optional(2, "b", int()).into(),
+                ])
+                .build()?,
+        )
+        .create()
+        .await?;
+    let ctx = SessionContext::new();
+    let provider =
+        IcebergTableProvider::from_catalog(fixtures.catalog(), table.ident().clone())
+            .await?;
+    let input = ctx
+        .sql("SELECT 20 AS b, 10 AS a")
+        .await?
+        .create_physical_plan()
+        .await?;
+    let error = provider
+        .insert_into(&ctx.state(), input, InsertOp::Append)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Input schema does not match Iceberg table schema"),
+        "{error}"
+    );
+
+    ctx.register_table("t", Arc::new(provider))?;
+    let loaded = fixtures.catalog().load_table(table.ident()).await?;
+    let tx = Transaction::new(&loaded);
+    tx.update_schema()
+        .delete_column("a")
+        .add_column(AddColumn::optional("a", int()))
+        .apply(tx)?
+        .commit(fixtures.catalog().as_ref())
+        .await?;
+    let error = ctx
+        .sql("INSERT INTO t VALUES (10, 20)")
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("The schema of ns.t changed"),
+        "{error}"
+    );
     Ok(())
 }
 

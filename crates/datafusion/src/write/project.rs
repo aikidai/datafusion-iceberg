@@ -59,10 +59,7 @@ pub fn project_with_partition(
     let partition_spec = metadata.default_partition_spec();
     let table_schema = metadata.current_schema();
 
-    if partition_spec.is_unpartitioned() {
-        return Ok(input);
-    }
-
+    let unpartitioned = partition_spec.is_unpartitioned();
     let input_schema = input.schema();
 
     // Validate that input_schema matches the Iceberg table schema
@@ -83,7 +80,7 @@ pub fn project_with_partition(
             .zip(expected_schema_cleaned.fields())
             .all(|(input, expected)| {
                 input.name() == expected.name()
-                    && input.data_type() == expected.data_type()
+                    && (unpartitioned || input.data_type() == expected.data_type())
             });
     if !same_columns {
         return plan_err!(
@@ -91,6 +88,9 @@ pub fn project_with_partition(
              Expected schema: {expected_schema_cleaned}\n\
              Input schema: {input_schema_cleaned}"
         );
+    }
+    if unpartitioned {
+        return Ok(input);
     }
 
     let mut projection_exprs: Vec<(Arc<dyn PhysicalExpr>, String)> =
