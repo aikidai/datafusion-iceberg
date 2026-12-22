@@ -34,6 +34,7 @@ mod row_change_sql;
 mod row_changes;
 mod scan_metrics;
 mod schema_evolution;
+mod sql_check;
 mod statistics;
 mod table_lookup;
 mod table_metadata;

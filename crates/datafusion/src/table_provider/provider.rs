@@ -24,13 +24,11 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{
-    DFSchemaRef, ToDFSchema, exec_datafusion_err, not_impl_err, plan_err,
-};
+use datafusion::common::{DFSchemaRef, ToDFSchema, exec_datafusion_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::logical_expr::dml::{
     InsertOp, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
 };
@@ -179,7 +177,6 @@ impl IcebergTableProvider {
         }
     }
 
-    /// Plans the update or deletion `action` of the rows for which `condition` is true.
     pub(crate) async fn change_rows(
         &self,
         state: &dyn Session,
@@ -214,6 +211,26 @@ impl IcebergTableProvider {
         plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
     }
 
+    pub(crate) async fn merge(
+        &self,
+        state: &dyn Session,
+        source: Arc<dyn ExecutionPlan>,
+        merge_schema: DFSchemaRef,
+        on: Expr,
+        clauses: Vec<MergeIntoClause>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (catalog, table) = self.resolve_for_write().await?;
+        check_reads_current_snapshot(&source, &table)?;
+        let merge = Merge {
+            source: Some((source, on)),
+            schema: merge_schema,
+            clauses,
+            column_defaults: self.column_defaults.clone(),
+            mode_property: "write.merge.mode",
+        };
+        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+    }
+
     /// The catalog to commit to and the table to write, whose schema is this
     /// provider's.
     async fn resolve_for_write(&self) -> Result<(Arc<dyn Catalog>, Table)> {
@@ -228,20 +245,12 @@ impl IcebergTableProvider {
         let current = schema_to_arrow_schema(table.metadata().current_schema())
             .map_err(to_datafusion_error)?;
         if current != *self.schema {
-            return plan_err!(
-                "The schema of {} changed while the statement was being planned; \
-                 run it again",
-                table.identifier()
-            );
+            return Err(changed_while_planning("schema", &table));
         }
         // Defaults aren't part of the Arrow schema.
         let defaults = column_defaults(table.metadata().current_schema())?;
         if defaults != self.column_defaults {
-            return plan_err!(
-                "The column defaults of {} changed while the statement was being \
-                 planned; run it again",
-                table.identifier()
-            );
+            return Err(changed_while_planning("column defaults", &table));
         }
         Ok((Arc::clone(catalog), table))
     }
@@ -332,22 +341,13 @@ impl TableProvider for IcebergTableProvider {
 
     async fn merge_into(
         &self,
-        state: &dyn Session,
-        source: Arc<dyn ExecutionPlan>,
-        merge_schema: DFSchemaRef,
-        on: Expr,
-        clauses: Vec<MergeIntoClause>,
+        _state: &dyn Session,
+        _source: Arc<dyn ExecutionPlan>,
+        _merge_schema: DFSchemaRef,
+        _on: Expr,
+        _clauses: Vec<MergeIntoClause>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (catalog, table) = self.resolve_for_write().await?;
-        check_reads_current_snapshot(&source, &table)?;
-        let merge = Merge {
-            source: Some((source, on)),
-            schema: merge_schema,
-            clauses,
-            column_defaults: self.column_defaults.clone(),
-            mode_property: "write.merge.mode",
-        };
-        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+        refuse_unprepared()
     }
 
     async fn delete_from(
@@ -371,9 +371,19 @@ impl TableProvider for IcebergTableProvider {
 /// DataFusion passes neither all parts of the statement nor a sign that it left some out.
 fn refuse_unprepared() -> Result<Arc<dyn ExecutionPlan>> {
     not_impl_err!(
-        "UPDATE and DELETE on an Iceberg table must be planned with \
+        "MERGE, UPDATE and DELETE on an Iceberg table must be planned with \
          iceberg_datafusion::sql::create_logical_plan"
     )
+}
+
+fn changed_while_planning(what: &str, table: &Table) -> DataFusionError {
+    to_datafusion_error(Error::new(
+        ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+        format!(
+            "The {what} of {} changed while the statement was being planned; run it again",
+            table.identifier()
+        ),
+    ))
 }
 
 /// Undoes the casts of type coercion among others, as files can't be skipped by those.

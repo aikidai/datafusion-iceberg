@@ -30,6 +30,7 @@ use iceberg::spec::{
     Schema, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{NamespaceIdent, TableIdent};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable};
 
@@ -59,7 +60,9 @@ async fn session(table: &FixtureTable) -> TestResult<SessionContext> {
 }
 
 async fn run(table: &FixtureTable, sql: &str) -> TestResult<String> {
-    let batches = session(table).await?.sql(sql).await?.collect().await?;
+    let ctx = session(table).await?;
+    let plan = create_logical_plan(&ctx.state(), sql).await?;
+    let batches = ctx.execute_logical_plan(plan).await?.collect().await?;
     Ok(pretty_format_batches(&batches)?.to_string())
 }
 
@@ -222,7 +225,8 @@ async fn applies_defaults_through_a_registered_catalog() -> TestResult {
         "MERGE INTO iceberg.ns.t AS t USING (VALUES (2)) AS s(id) ON t.id = s.id
          WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
     ] {
-        ctx.sql(write).await?.collect().await?;
+        let plan = create_logical_plan(&ctx.state(), write).await?;
+        ctx.execute_logical_plan(plan).await?.collect().await?;
     }
     assert_eq!(
         run(&table, "SELECT id, v FROM t ORDER BY id").await?,
@@ -323,7 +327,8 @@ async fn rejects_a_changed_partition_spec() -> TestResult {
         ])?;
         table.append().file(batch).commit().await?;
         let ctx = session(&table).await?;
-        let planned = ctx.sql(write).await?.create_physical_plan().await?;
+        let plan = create_logical_plan(&ctx.state(), write).await?;
+        let planned = ctx.state().create_physical_plan(&plan).await?;
 
         let spec = UnboundPartitionSpec::builder()
             .add_partition_field(

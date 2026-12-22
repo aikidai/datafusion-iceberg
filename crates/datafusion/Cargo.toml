@@ -47,7 +47,6 @@ uuid = { version = "1.18", features = ["v7"] }
 
 [features]
 default = ["sql"]
-# `sql`, which plans `UPDATE` and `DELETE` statements.
 sql = ["datafusion/sql"]
 # `IcebergPhysicalCodec`, for engines that send plans to other processes or across FFI.
 proto = ["dep:datafusion-proto", "dep:prost", "dep:rmp-serde"]

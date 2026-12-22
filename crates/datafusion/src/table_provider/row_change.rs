@@ -15,8 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Takes what an `UPDATE` or `DELETE` says from its logical plan, before the optimizer
-//! rewrites the plan.
+//! Takes what a statement says from its logical plan before the optimizer rewrites it.
 
 use std::sync::Arc;
 
@@ -25,13 +24,13 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{Column, internal_err, not_impl_err, plan_err};
+use datafusion::common::{Column, DFSchemaRef, internal_err, not_impl_err, plan_err};
 use datafusion::datasource::{
     DefaultTableSource, TableProvider, TableType, provider_as_source,
 };
 use datafusion::error::Result;
 use datafusion::execution::SessionState;
-use datafusion::logical_expr::dml::MergeIntoAction;
+use datafusion::logical_expr::dml::{MergeIntoAction, MergeIntoClause};
 use datafusion::logical_expr::expr::Alias;
 use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{
@@ -43,7 +42,8 @@ use datafusion::physical_plan::empty::EmptyExec;
 
 use super::provider::IcebergTableProvider;
 
-/// Makes each `UPDATE` or `DELETE` on an Iceberg table in `plan` runnable, or fails.
+/// Makes each `MERGE`, `UPDATE` or `DELETE` on an Iceberg table in `plan` runnable, or
+/// fails.
 ///
 /// For SQL, use `sql::create_logical_plan`, as `plan` may lack parts of the statement.
 pub fn prepare_row_changes(
@@ -51,34 +51,29 @@ pub fn prepare_row_changes(
     plan: LogicalPlan,
 ) -> Result<LogicalPlan> {
     let prepared = plan.transform_down(|plan| {
+        if let LogicalPlan::Analyze(analyze) = &plan
+            && let LogicalPlan::Dml(dml) = analyze.input.as_ref()
+            && changed_table(dml).is_some()
+        {
+            return not_impl_err!(
+                "EXPLAIN ANALYZE runs the statement, so it isn't supported for {}. Use \
+                 EXPLAIN",
+                dml.op
+            );
+        }
         let LogicalPlan::Dml(dml) = &plan else {
             return Ok(Transformed::no(plan));
         };
-        let is_row_change = matches!(dml.op, WriteOp::Update | WriteOp::Delete);
-        let provider = dml
-            .target
-            .downcast_ref::<DefaultTableSource>()
-            .map(|source| source.table_provider.as_ref())
-            .and_then(|provider| provider.downcast_ref::<IcebergTableProvider>())
-            .filter(|_| is_row_change)
-            .cloned();
-        let Some(provider) = provider else {
+        let Some(table) = changed_table(dml).cloned() else {
             return Ok(Transformed::no(plan));
         };
-        let options = state.config_options();
-        let analyzed = state
-            .analyzer()
-            .execute_and_check(plan, options, |_, _| {})?;
-        let LogicalPlan::Dml(dml) = analyzed else {
-            return internal_err!("The analyzer replaced a statement: {analyzed}");
+        let dml = match &dml.op {
+            WriteOp::MergeInto(_) => DmlStatement {
+                target: provider_as_source(Arc::new(PreparedMerge { table })),
+                ..dml.clone()
+            },
+            _ => prepare_update_or_delete(state, plan, table)?,
         };
-        let change = RowChange::try_new(provider, &dml)?;
-        let target = provider_as_source(Arc::new(change));
-        // The table has the statement's condition now, and the optimizer nothing to change.
-        let input =
-            LogicalPlanBuilder::scan(dml.table_name.clone(), Arc::clone(&target), None)?;
-        let dml =
-            DmlStatement::new(dml.table_name, target, dml.op, Arc::new(input.build()?));
         Ok(Transformed::new(
             LogicalPlan::Dml(dml),
             true,
@@ -88,7 +83,80 @@ pub fn prepare_row_changes(
     Ok(prepared.data)
 }
 
-/// The target of a prepared statement, which knows the rows to change.
+fn changed_table(dml: &DmlStatement) -> Option<&IcebergTableProvider> {
+    if !matches!(
+        dml.op,
+        WriteOp::Update | WriteOp::Delete | WriteOp::MergeInto(_)
+    ) {
+        return None;
+    }
+    let source = dml.target.downcast_ref::<DefaultTableSource>()?;
+    source.table_provider.downcast_ref()
+}
+
+fn prepare_update_or_delete(
+    state: &SessionState,
+    plan: LogicalPlan,
+    table: IcebergTableProvider,
+) -> Result<DmlStatement> {
+    let options = state.config_options();
+    let analyzed = state
+        .analyzer()
+        .execute_and_check(plan, options, |_, _| {})?;
+    let LogicalPlan::Dml(dml) = analyzed else {
+        return internal_err!("The analyzer replaced a statement: {analyzed}");
+    };
+    let change = RowChange::try_new(table, &dml)?;
+    let target = provider_as_source(Arc::new(change));
+    let input =
+        LogicalPlanBuilder::scan(dml.table_name.clone(), Arc::clone(&target), None)?;
+    Ok(DmlStatement::new(
+        dml.table_name,
+        target,
+        dml.op,
+        Arc::new(input.build()?),
+    ))
+}
+
+#[derive(Debug)]
+struct PreparedMerge {
+    table: IcebergTableProvider,
+}
+
+#[async_trait]
+impl TableProvider for PreparedMerge {
+    fn schema(&self) -> SchemaRef {
+        self.table.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.table.table_type()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn Session,
+        projection: Option<&[usize]>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.table.scan(state, projection, filters, limit).await
+    }
+
+    async fn merge_into(
+        &self,
+        state: &dyn Session,
+        source: Arc<dyn ExecutionPlan>,
+        merge_schema: DFSchemaRef,
+        on: Expr,
+        clauses: Vec<MergeIntoClause>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        self.table
+            .merge(state, source, merge_schema, on, clauses)
+            .await
+    }
+}
+
 #[derive(Debug)]
 struct RowChange {
     table: IcebergTableProvider,
@@ -140,7 +208,6 @@ impl RowChange {
     }
 }
 
-/// The new values of an update, whose projection has all columns of the target.
 fn assignments(
     projection: &Projection,
     target: &SchemaRef,
@@ -165,8 +232,7 @@ fn assignments(
     Ok(assignments)
 }
 
-/// The condition for which `rows`, a filtered scan of the statement's table, has a row.
-/// `None` if it has all rows.
+/// `None` if the statement changes all rows.
 fn condition(mut rows: &LogicalPlan, dml: &DmlStatement) -> Result<Option<Expr>> {
     let mut filters = vec![];
     loop {
@@ -207,7 +273,6 @@ fn refuse_node<T>(plan: &LogicalPlan) -> Result<T> {
     )
 }
 
-/// All columns belong to the statement's only table.
 fn without_qualifiers(expr: &Expr) -> Result<Expr> {
     let expr = expr.clone().transform_up(|expr| {
         Ok(match expr {

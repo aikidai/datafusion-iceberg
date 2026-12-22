@@ -26,8 +26,12 @@ use datafusion::arrow::array::{
     ArrayRef, AsArray, BooleanArray, Float64Array, Int32Array, ListArray, RecordBatch,
     StructArray,
 };
-use datafusion::arrow::datatypes::{DataType, Field, Int32Type, UInt64Type};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Int32Type, Schema as ArrowSchema, UInt64Type,
+};
 use datafusion::common::Result as DataFusionResult;
+use datafusion::datasource::empty::EmptyTable;
+use datafusion::datasource::provider_as_source;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::execution::memory_pool::{
     MemoryConsumer, MemoryPool, MemoryReservation, UnboundedMemoryPool,
@@ -40,10 +44,10 @@ use datafusion::logical_expr::{
 use datafusion::physical_plan::{collect, displayable};
 use iceberg::spec::{
     DataContentType, DataFile, FormatVersion, ListType, NestedField, PrimitiveType,
-    Schema, StructType, Type,
+    Schema, StructType, Transform, Type,
 };
 use iceberg::table::Table;
-use iceberg::transaction::{ApplyTransactionAction, Transaction};
+use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, CommitErrorKind, ErrorKind, TableCreation, TableIdent};
 use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{
@@ -231,14 +235,14 @@ async fn refuses_statements_that_would_run_only_partly() -> TestResult {
             ("DELETE FROM iceberg.ns.t(5) WHERE id = 1", "arguments"),
             (
                 "DELETE FROM iceberg.ns.t AS x (v, id) WHERE id = 1",
-                "column names",
+                "columns in the alias",
             ),
             ("DELETE FROM iceberg.ns.t AS st WHERE st.a = 1", "alias"),
-            ("DELETE FROM iceberg.ns.t LIMIT 1", "LIMIT"),
-            ("DELETE FROM iceberg.ns.t ORDER BY id LIMIT 1", "ORDER BY"),
-            ("DELETE FROM iceberg.ns.t RETURNING id", "RETURNING"),
-            ("DELETE FROM iceberg.ns.t USING iceberg.ns.t AS u", "USING"),
-            ("DELETE FROM iceberg.ns.t, iceberg.ns.t", "several tables"),
+            ("DELETE FROM iceberg.ns.t LIMIT 1", "Delete-limit"),
+            ("DELETE FROM iceberg.ns.t ORDER BY id LIMIT 1", "Delete-order-by"),
+            ("DELETE FROM iceberg.ns.t RETURNING id", "Delete-returning"),
+            ("DELETE FROM iceberg.ns.t USING iceberg.ns.t AS u", "Using clause"),
+            ("DELETE FROM iceberg.ns.t, iceberg.ns.t", "single table"),
             (
                 "DELETE FROM iceberg.ns.t JOIN iceberg.ns.t AS u ON true",
                 "joins",
@@ -278,7 +282,7 @@ async fn refuses_statements_that_would_run_only_partly() -> TestResult {
             ("UPDATE iceberg.ns.t PARTITION (p0) SET v = 0", "PARTITION"),
             (
                 "UPDATE iceberg.ns.t AS x (v, id) SET a = x.id",
-                "column names",
+                "columns in the alias",
             ),
             ("UPDATE iceberg.ns.t SET st.a = 77", "st.a"),
             ("UPDATE iceberg.ns.t SET nosuch.v = 0", "nosuch.v"),
@@ -289,20 +293,61 @@ async fn refuses_statements_that_would_run_only_partly() -> TestResult {
             ),
             (
                 "UPDATE iceberg.ns.t SET v = 1, V = 2",
-                "column v more than once",
+                "column V more than once",
             ),
             (
                 "UPDATE iceberg.ns.t SET v = 1, t.v = 2",
-                "column v more than once",
+                "column t.v more than once",
             ),
-            ("UPDATE iceberg.ns.t SET (v, a) = (1, 2)", "list of columns"),
+            ("UPDATE iceberg.ns.t SET (v, a) = (1, 2)", "Tuples"),
             ("UPDATE iceberg.ns.t SET nosuch = 0", "nosuch"),
             (
                 "UPDATE iceberg.ns.t SET v = 0 FROM iceberg.ns.t AS u",
                 "FROM",
             ),
-            ("UPDATE iceberg.ns.t SET v = 0 RETURNING id", "RETURNING"),
-            ("UPDATE iceberg.ns.t SET v = 0 LIMIT 1", "LIMIT"),
+            ("UPDATE iceberg.ns.t SET v = 0 RETURNING id", "Update-returning"),
+            ("UPDATE iceberg.ns.t SET v = 0 LIMIT 1", "Update-limit"),
+            ("UPDATE iceberg.ns.t SET v = DEFAULT", "DEFAULT"),
+            (
+                "DELETE FROM iceberg.ns.t WHERE coalesce(v, 0) FILTER (WHERE id < 3) >= 0",
+                "FILTER on the scalar function coalesce",
+            ),
+            (
+                "UPDATE iceberg.ns.t SET v = abs(v) FILTER (WHERE id = 1)",
+                "FILTER on the scalar function abs",
+            ),
+            (
+                "MERGE INTO iceberg.ns.t AS t USING iceberg.ns.t AS s TABLESAMPLE (10 PERCENT)
+                 ON t.id = s.id WHEN MATCHED THEN DELETE",
+                "TABLESAMPLE",
+            ),
+            (
+                "MERGE INTO iceberg.ns.t AS t
+                 USING (SELECT * FROM iceberg.ns.t TABLESAMPLE (10 PERCENT)) AS s
+                 ON t.id = s.id WHEN MATCHED THEN DELETE",
+                "TABLESAMPLE",
+            ),
+            (
+                "MERGE INTO iceberg.ns.t AS t USING iceberg.ns.t AS s
+                 ON t.id = s.id AND coalesce(s.v, 0) FILTER (WHERE s.id = 1) >= 0
+                 WHEN MATCHED THEN DELETE",
+                "FILTER on the scalar function coalesce",
+            ),
+            (
+                "MERGE INTO iceberg.ns.t AS t USING iceberg.ns.t AS s ON t.id = s.id
+                 WHEN MATCHED THEN UPDATE SET v = DEFAULT",
+                "DEFAULT",
+            ),
+            ("EXPLAIN ANALYZE DELETE FROM iceberg.ns.t", "Use EXPLAIN"),
+            (
+                "EXPLAIN (ANALYZE, VERBOSE) UPDATE iceberg.ns.t SET v = 0",
+                "Use EXPLAIN",
+            ),
+            (
+                "EXPLAIN ANALYZE MERGE INTO iceberg.ns.t AS t USING iceberg.ns.t AS s
+                 ON t.id = s.id WHEN MATCHED THEN DELETE",
+                "Use EXPLAIN",
+            ),
             (
                 "UPDATE iceberg.ns.t JOIN iceberg.ns.t AS u ON true SET v = 0",
                 "joins",
@@ -330,9 +375,19 @@ async fn refuses_statements_planned_elsewhere() -> TestResult {
         "DELETE FROM iceberg.ns.t",
         "DELETE FROM iceberg.ns.t TABLESAMPLE (10 PERCENT)",
         "UPDATE iceberg.ns.t SET v = 0",
+        "MERGE INTO iceberg.ns.t AS t USING iceberg.ns.t AS s ON t.id = s.id
+         WHEN MATCHED THEN DELETE",
     ] {
-        let error = table.ctx.sql(sql).await?.collect().await.unwrap_err();
-        assert!(error.to_string().contains("create_logical_plan"), "{error}");
+        for sql in [sql.to_string(), format!("EXPLAIN ANALYZE {sql}")] {
+            let error = table.ctx.sql(&sql).await?.collect().await.unwrap_err();
+            assert!(error.to_string().contains("create_logical_plan"), "{error}");
+        }
+        let plan = table.ctx.state().create_logical_plan(sql).await?;
+        let plan = LogicalPlanBuilder::from(plan)
+            .explain(false, true)?
+            .build()?;
+        let error = prepare_row_changes(&table.ctx.state(), plan).unwrap_err();
+        assert!(error.to_string().contains("Use EXPLAIN"), "{error}");
     }
     assert_eq!(table.ids().await?.len(), 6);
     Ok(())
@@ -492,6 +547,27 @@ async fn refuses_plans_with_more_than_a_filter() -> TestResult {
             );
         }
     }
+    let other_table =
+        LogicalPlanBuilder::scan("iceberg.ns.other", Arc::clone(&scan.source), None)?;
+    let columns = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        true,
+    )]));
+    let other_columns = LogicalPlanBuilder::scan(
+        scan.table_name.clone(),
+        provider_as_source(Arc::new(EmptyTable::new(columns))),
+        None,
+    )?;
+    for input in [other_table, other_columns] {
+        let input = input.filter(col("id").eq(lit(1)))?.build()?;
+        let plan = dml(WriteOp::Delete, input);
+        let error = prepare_row_changes(&state, plan).unwrap_err().to_string();
+        assert!(
+            error.contains("only support a plan that filters"),
+            "{error}"
+        );
+    }
     let partial = rows().project(vec![col("id")])?.build()?;
     let error = prepare_row_changes(&state, dml(WriteOp::Update, partial)).unwrap_err();
     assert!(error.to_string().contains("exactly the columns"), "{error}");
@@ -547,6 +623,97 @@ async fn deletes_all_rows_without_a_scan() -> TestResult {
         .await?;
     assert!(collect(plan, state.task_ctx()).await.is_err());
     assert_eq!(table.ids().await?.len(), 6);
+    Ok(())
+}
+
+/// Unlike other statements, it writes no files that need a partition.
+#[tokio::test]
+async fn deletes_all_rows_after_a_partition_spec_change() -> TestResult {
+    for version in VERSIONS {
+        let table = TestTable::with_rows(version, &[]).await?;
+        let state = table.ctx.state();
+        let plan = create_logical_plan(&state, "DELETE FROM iceberg.ns.t").await?;
+        let plan = state.create_physical_plan(&plan).await?;
+        let tx = Transaction::new(&table.load().await?);
+        tx.update_partition_spec()
+            .add_field("id_bucket", "id", Transform::Bucket(4))
+            .apply(tx)?
+            .commit(table.catalog.as_ref())
+            .await?;
+        collect(plan, state.task_ctx()).await?;
+        assert_eq!(table.ids().await?, []);
+        assert_eq!(table.files(DataContentType::Data).await?, []);
+        table
+            .run("INSERT INTO iceberg.ns.t (id) VALUES (7)")
+            .await?;
+        assert_eq!(table.ids().await?, [Some(7)]);
+    }
+    Ok(())
+}
+
+/// A logical plan has the columns of the table as it was, but reads its current rows.
+#[tokio::test]
+async fn logical_plans_run_on_the_current_table() -> TestResult {
+    for sql in [
+        "DELETE FROM iceberg.ns.t WHERE id <= 2",
+        "UPDATE iceberg.ns.t SET v = 0 WHERE id <= 2",
+        "MERGE INTO iceberg.ns.t AS t USING (VALUES (0), (1), (2)) AS s(id) ON t.id = s.id
+         WHEN MATCHED THEN DELETE",
+    ] {
+        let table = TestTable::with_rows(FormatVersion::V3, &[]).await?;
+        let plan = create_logical_plan(&table.ctx.state(), sql).await?;
+        table
+            .run("INSERT INTO iceberg.ns.t (id) VALUES (0)")
+            .await?;
+        assert_eq!(table.run_plan(plan.clone()).await?, 3, "{sql}");
+
+        let tx = Transaction::new(&table.load().await?);
+        let int = Type::Primitive(PrimitiveType::Int);
+        tx.update_schema()
+            .add_column(AddColumn::optional("new", int))
+            .apply(tx)?
+            .commit(table.catalog.as_ref())
+            .await?;
+        let error = table.ctx.execute_logical_plan(plan).await?.collect().await;
+        let error = from_datafusion_error(error.unwrap_err());
+        let stale = ErrorKind::Commit(CommitErrorKind::StaleSnapshot);
+        assert_eq!(error.kind(), stale, "{error}");
+    }
+    Ok(())
+}
+
+/// DataFusion can take a null of one timestamp type for a null of the other.
+#[tokio::test]
+async fn sets_timestamps_with_and_without_time_zone_to_null() -> TestResult {
+    let table = TestTable::with_rows(FormatVersion::V3, &[]).await?;
+    let time = Type::Primitive(PrimitiveType::Timestamp);
+    let instant = Type::Primitive(PrimitiveType::Timestamptz);
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(1, "time", time).into(),
+            NestedField::optional(2, "instant", instant).into(),
+        ])
+        .build()?;
+    let creation = TableCreation::builder()
+        .name("times".to_string())
+        .schema(schema)
+        .build();
+    let namespace = table.ident.namespace();
+    table.catalog.create_table(namespace, creation).await?;
+    let times = "'2020-01-01T00:00:00', '2020-01-01T00:00:00Z'";
+    for sql in [
+        format!("INSERT INTO iceberg.ns.times VALUES ({times})"),
+        "UPDATE iceberg.ns.times SET time = NULL, instant = NULL".to_string(),
+        "UPDATE iceberg.ns.times SET time = '2020-01-01T00:00:00',
+         instant = '2020-01-01T00:00:00Z'"
+            .to_string(),
+        format!(
+            "MERGE INTO iceberg.ns.times AS t USING (VALUES (1)) AS s(id) ON t.time IS NULL
+             WHEN NOT MATCHED THEN INSERT (time, instant) VALUES ({times})"
+        ),
+    ] {
+        assert_eq!(table.run(&sql).await?, 1, "{sql}");
+    }
     Ok(())
 }
 
@@ -738,25 +905,45 @@ impl MemoryPool for RecordingPool {
 }
 
 #[tokio::test]
-async fn reserves_memory_for_the_positions_of_deleted_rows() -> TestResult {
-    let pool = Arc::new(RecordingPool::default());
-    let runtime = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::clone(&pool) as _)
-        .build_arc()?;
-    let config = SessionConfig::new()
-        .with_option_extension(IcebergDataFusionConfig::default())
-        .with_target_partitions(1);
-    let ctx = SessionContext::new_with_config_rt(config, runtime);
-    let (table, _) =
-        TestTable::build(FormatVersion::V3, &MERGE_ON_READ_ALWAYS, ctx).await?;
-    let insert = "INSERT INTO iceberg.ns.t (id) SELECT value FROM range(0, 20000)";
-    table.run(insert).await?;
-    assert_eq!(
-        table.run("DELETE FROM iceberg.ns.t WHERE id > 0").await?,
-        19999
-    );
-    let most = pool.most.lock().unwrap();
-    let (_, positions) = most.get("IcebergMergeWriteExec").ok_or("no reservation")?;
-    assert!(*positions >= 19999 * size_of::<i64>(), "{positions}");
+async fn reserves_memory_for_rows_and_positions() -> TestResult {
+    const ROWS: usize = 20_000;
+    for (properties, delete, consumer, least) in [
+        (
+            &MERGE_ON_READ_ALWAYS as &[_],
+            "id > 0",
+            "IcebergMergeWriteExec",
+            2 * (ROWS - 1) * size_of::<i64>(),
+        ),
+        (
+            &MERGE_ON_READ_ALWAYS,
+            "id > 0",
+            "IcebergMergeSink",
+            (ROWS - 1) * size_of::<i64>(),
+        ),
+        (
+            &[],
+            "id = 19999",
+            "IcebergMergeWriteExec",
+            (ROWS / 2) * 5 * size_of::<i32>(),
+        ),
+    ] {
+        let pool = Arc::new(RecordingPool::default());
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::clone(&pool) as _)
+            .build_arc()?;
+        let config = SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .with_target_partitions(1);
+        let ctx = SessionContext::new_with_config_rt(config, runtime);
+        let (table, _) = TestTable::build(FormatVersion::V3, properties, ctx).await?;
+        let insert =
+            format!("INSERT INTO iceberg.ns.t (id) SELECT value FROM range(0, {ROWS})");
+        table.run(&insert).await?;
+        let delete = format!("DELETE FROM iceberg.ns.t WHERE {delete}");
+        table.run(&delete).await?;
+        let most = pool.most.lock().unwrap();
+        let (_, most) = most.get(consumer).ok_or("no reservation")?;
+        assert!(*most >= least, "{delete}: {consumer} {most} {least}");
+    }
     Ok(())
 }

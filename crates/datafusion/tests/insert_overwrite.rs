@@ -35,6 +35,7 @@ use iceberg::spec::{
 };
 use iceberg::table::Table;
 use iceberg::{CommitErrorKind, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::write::IcebergCommitSink;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider, OverwriteMode,
@@ -103,7 +104,9 @@ async fn plan(
     ctx: &SessionContext,
     sql: &str,
 ) -> Result<Arc<dyn ExecutionPlan>, Box<dyn Error>> {
-    Ok(ctx.sql(sql).await?.create_physical_plan().await?)
+    let plan = create_logical_plan(&ctx.state(), sql).await?;
+    let rows = ctx.execute_logical_plan(plan).await?;
+    Ok(rows.create_physical_plan().await?)
 }
 
 async fn query(ctx: &SessionContext, sql: &str) -> Result<String, Box<dyn Error>> {

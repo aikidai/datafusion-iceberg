@@ -20,8 +20,8 @@ use iceberg::{CommitErrorKind, Error, ErrorKind};
 
 /// Converts a datafusion error into an iceberg error.
 ///
-/// The kind of a failed write tells whether it was committed. Nothing was if the kind is
-/// [`ErrorKind::Commit`] with any [`CommitErrorKind`] but `StateUnknown`.
+/// After a failed write whose kind isn't [`ErrorKind::Commit`], or is `StateUnknown`, the
+/// table may have changed.
 pub fn from_datafusion_error(error: DataFusionError) -> Error {
     let mut inner = &error;
     loop {

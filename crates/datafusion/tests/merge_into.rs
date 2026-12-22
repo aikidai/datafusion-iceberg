@@ -25,15 +25,16 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::{Int32Type, UInt64Type};
 use datafusion::common::DFSchema;
-use datafusion::datasource::TableProvider;
+use datafusion::datasource::{TableProvider, source_as_provider};
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::{
     MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
 };
-use datafusion::logical_expr::{col, lit};
+use datafusion::logical_expr::{LogicalPlan, col, lit};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use iceberg::TableIdent;
 use iceberg::spec::{NestedField, Operation, PrimitiveType, Schema, Transform, Type};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
 };
@@ -102,7 +103,8 @@ async fn two_files() -> TestResult<(FixtureCatalog, FixtureTable, SessionContext
 }
 
 async fn plan(ctx: &SessionContext, sql: &str) -> TestResult<Arc<dyn ExecutionPlan>> {
-    Ok(ctx.sql(sql).await?.create_physical_plan().await?)
+    let plan = create_logical_plan(&ctx.state(), sql).await?;
+    Ok(ctx.state().create_physical_plan(&plan).await?)
 }
 
 /// Runs a merge into `ns.t` and returns its count.
@@ -409,13 +411,21 @@ async fn rejects_a_recreated_table() -> TestResult {
     Ok(())
 }
 
-/// Deletes from a self-merge planned by calling the provider: rows whose `id` is 1, and
-/// rows the source doesn't have.
+/// Calls the target of a prepared `MERGE` to delete rows whose `id` is 1, and rows that
+/// `source` doesn't have.
 async fn plan_self_merge(
     ctx: &SessionContext,
     provider: &IcebergTableProvider,
     source: Arc<dyn ExecutionPlan>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    ctx.deregister_table("t")?;
+    ctx.register_table("t", Arc::new(provider.clone()))?;
+    let merge = "MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN DELETE";
+    let LogicalPlan::Dml(prepared) = create_logical_plan(&ctx.state(), merge).await?
+    else {
+        panic!("Not a DML plan");
+    };
+    let target = source_as_provider(&prepared.target)?;
     let target_schema = DFSchema::try_from_qualified_schema("t", &provider.schema())?;
     let source_schema = DFSchema::try_from_qualified_schema("s", &source.schema())?;
     let delete = |kind, predicate| MergeIntoClause {
@@ -423,7 +433,7 @@ async fn plan_self_merge(
         predicate,
         action: MergeIntoAction::Delete,
     };
-    provider
+    target
         .merge_into(
             &ctx.state(),
             source,
