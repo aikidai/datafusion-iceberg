@@ -24,7 +24,7 @@ pub mod codec;
 mod config;
 pub use config::{
     DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergExecutionConfig,
-    IcebergParquetConfig,
+    IcebergParquetConfig, IcebergWriteConfig, OverwriteMode,
 };
 
 mod error;

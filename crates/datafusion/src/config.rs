@@ -18,7 +18,9 @@
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use datafusion::common::{config_field, config_namespace, extensions_options};
+use datafusion::common::{
+    config_datafusion_err, config_field, config_namespace, extensions_options,
+};
 use datafusion::config::ConfigExtension;
 use datafusion::prelude::SessionConfig;
 use iceberg::arrow::{ArrowReaderOptions, ParquetReadOptions};
@@ -58,8 +60,48 @@ extensions_options! {
     pub struct IcebergDataFusionConfig {
         /// Options for executing table scans.
         pub execution: IcebergExecutionConfig, default = IcebergExecutionConfig::default()
+        /// Options for writing to tables.
+        pub write: IcebergWriteConfig, default = IcebergWriteConfig::default()
     }
 }
+
+config_namespace! {
+    /// Options for Iceberg writes, under `iceberg.write`.
+    pub struct IcebergWriteConfig {
+        /// What `INSERT OVERWRITE` replaces: `full` for the whole table, `dynamic` for
+        /// only the partitions that receive rows. Read when the insert is planned.
+        pub overwrite_mode: OverwriteMode, default = OverwriteMode::default()
+    }
+}
+
+/// What an `INSERT OVERWRITE` replaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverwriteMode {
+    /// Every row of the table.
+    #[default]
+    Full,
+    /// The partitions that receive rows. An insert without rows changes nothing.
+    Dynamic,
+}
+
+impl fmt::Display for OverwriteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Full => "full",
+            Self::Dynamic => "dynamic",
+        })
+    }
+}
+
+config_field!(OverwriteMode, value => match value.to_ascii_lowercase().as_str() {
+    "full" => OverwriteMode::Full,
+    "dynamic" => OverwriteMode::Dynamic,
+    _ => {
+        return Err(config_datafusion_err!(
+            "Invalid Iceberg overwrite mode '{value}', expected 'full' or 'dynamic'"
+        ));
+    }
+});
 
 config_namespace! {
     /// Options for executing Iceberg scans, under `iceberg.execution`.
@@ -174,6 +216,7 @@ pub(crate) fn arrow_reader_options(config: &SessionConfig) -> ArrowReaderOptions
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datafusion::config::ConfigOptions;
     use datafusion::prelude::SessionContext;
 
     #[test]
@@ -236,6 +279,30 @@ mod tests {
             .collect()
             .await?;
             assert_eq!(limit(), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overwrite_mode_accepts_only_known_values() -> datafusion::error::Result<()> {
+        let mut options = SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .options()
+            .as_ref()
+            .clone();
+        let mode = |options: &ConfigOptions| {
+            let iceberg = options.extensions.get::<IcebergDataFusionConfig>().unwrap();
+            iceberg.write.overwrite_mode
+        };
+        assert_eq!(mode(&options), OverwriteMode::Full);
+        options.set("iceberg.write.overwrite_mode", "Dynamic")?;
+        assert_eq!(mode(&options), OverwriteMode::Dynamic);
+        for value in ["", "partitions", "true"] {
+            let error = options
+                .set("iceberg.write.overwrite_mode", value)
+                .unwrap_err();
+            assert!(error.to_string().contains("expected 'full' or 'dynamic'"));
+            assert_eq!(mode(&options), OverwriteMode::Dynamic);
         }
         Ok(())
     }

@@ -44,11 +44,11 @@ use crate::read::{
     LazyFileScanTaskProvider,
 };
 use crate::table_provider::column_defaults::column_defaults;
-use crate::to_datafusion_error;
-use crate::write::commit::IcebergCommitSink;
+use crate::write::commit::{IcebergCommitSink, check_one_partition_spec};
 use crate::write::exec::IcebergWriteExec;
 use crate::write::merge::plan::{Merge, plan_merge};
 use crate::write::project::project_with_partition;
+use crate::{IcebergDataFusionConfig, OverwriteMode, to_datafusion_error};
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
 /// to resolve a scan and whether the table can accept an insert.
@@ -248,13 +248,17 @@ impl TableProvider for IcebergTableProvider {
 
     async fn insert_into(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let overwrite = match insert_op {
-            InsertOp::Append => false,
-            InsertOp::Overwrite => true,
+            InsertOp::Append => None,
+            InsertOp::Overwrite => {
+                let config =
+                    IcebergDataFusionConfig::from_config_or_default(state.config());
+                Some(config.write.overwrite_mode)
+            }
             InsertOp::Replace => {
                 return not_impl_err!(
                     "IcebergTableProvider supports only append and overwrite \
@@ -264,8 +268,11 @@ impl TableProvider for IcebergTableProvider {
         };
 
         let (catalog, table) = self.resolve_for_write().await?;
-        if overwrite {
+        if overwrite.is_some() {
             check_reads_current_snapshot(&input, &table)?;
+        }
+        if overwrite == Some(OverwriteMode::Dynamic) {
+            check_one_partition_spec(&table).await?;
         }
 
         let input = project_with_partition(input, &table)?;
