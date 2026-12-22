@@ -16,13 +16,14 @@
 // under the License.
 
 use datafusion::error::Result;
+use datafusion::logical_expr::AggregateUDF;
 use datafusion::sql::sqlparser::ast::{
     AccessExpr, Array, ArrayElemTypeDef, CaseWhen, DataType, DictionaryField,
     DuplicateTreatment, ExactNumberInfo, Expr, Function, FunctionArg, FunctionArgExpr,
     FunctionArgumentClause, FunctionArgumentList, FunctionArguments, Ident, Interval,
     JsonPath, JsonPathElem, LambdaFunction, LambdaFunctionParameter, Map, MapEntry,
-    NullTreatment, ObjectName, StructField, Subscript, TypedString, UnaryOperator,
-    WindowFrame, WindowFrameBound, WindowSpec, WindowType,
+    NullTreatment, ObjectName, StructField, Subscript, TimezoneInfo, TypedString,
+    UnaryOperator, Value, WindowFrame, WindowFrameBound, WindowSpec, WindowType,
 };
 
 use super::{Checker, Names, Scope, refuse};
@@ -59,6 +60,14 @@ impl Checker<'_> {
                 .map_or(Ok(()), |ident| self.column(ident, scope)),
             Expr::Value(_) | Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => Ok(()),
             Expr::CompoundFieldAccess { root, access_chain } => {
+                let is_index = matches!(
+                    access_chain.first(),
+                    Some(AccessExpr::Subscript(Subscript::Index { .. }))
+                );
+                refuse(&[(
+                    "DISTINCT in array_agg(...)[...]; use array_element(array_agg(...), ...)",
+                    is_index && self.is_distinct_array_agg(root),
+                )])?;
                 self.expr(root, scope)?;
                 for access in access_chain {
                     match access {
@@ -174,14 +183,13 @@ impl Checker<'_> {
                 self.exprs([expr.as_ref(), pattern.as_ref()], scope)?;
                 self.exprs(escape_char.as_deref(), scope)
             }
-            Expr::UnaryOp { op, expr } => {
-                refuse(&[(
-                    "a minus before INTERVAL with an operator in it; put the INTERVAL in \
-                     parentheses",
-                    *op == UnaryOperator::Minus && is_interval_of_operation(expr),
-                )])?;
-                self.expr(expr, scope)
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr,
+            } if let Expr::Interval(interval) = expr.as_ref() => {
+                self.interval(interval, true, scope)
             }
+            Expr::UnaryOp { op: _, expr } => self.expr(expr, scope),
             Expr::Cast {
                 kind: _,
                 expr,
@@ -272,7 +280,7 @@ impl Checker<'_> {
                     ..scope
                 },
             ),
-            Expr::Interval(interval) => self.expr(&interval.value, scope),
+            Expr::Interval(interval) => self.interval(interval, false, scope),
             Expr::Lambda(LambdaFunction {
                 params,
                 body,
@@ -307,6 +315,35 @@ impl Checker<'_> {
         }
     }
 
+    fn interval(&self, interval: &Interval, negated: bool, scope: Scope) -> Result<()> {
+        refuse(&[(
+            "a minus before the second part of an INTERVAL; put the INTERVAL in parentheses, \
+             with the minus before them",
+            negates_one_part(&interval.value, negated),
+        )])?;
+        self.expr(&interval.value, scope)
+    }
+
+    fn is_distinct_array_agg(&self, mut expr: &Expr) -> bool {
+        while let Expr::Nested(inner) = expr {
+            expr = inner;
+        }
+        let Expr::Function(function) = expr else {
+            return false;
+        };
+        let is_distinct = matches!(
+            &function.args,
+            FunctionArguments::List(args)
+                if args.duplicate_treatment == Some(DuplicateTreatment::Distinct)
+        );
+        is_distinct
+            && function.over.is_none()
+            && matches!(
+                self.function_kind(&function.name, false),
+                FunctionKind::Aggregate(function) if function.name() == "array_agg"
+            )
+    }
+
     fn column(&self, name: &Ident, scope: Scope) -> Result<()> {
         let name = self.names.normalize(name.clone());
         refuse(&[(
@@ -326,14 +363,19 @@ impl Checker<'_> {
             null_treatment,
             over,
         } = function;
+        let is_query = matches!(args, FunctionArguments::Subquery(_));
         refuse(&[
             (
                 "parameters before the arguments of a function",
                 *parameters != FunctionArguments::None,
             ),
             (
+                "a query in ARRAY(...); use array_agg(...) in the query",
+                is_query && name.to_string().eq_ignore_ascii_case("array"),
+            ),
+            (
                 "a query as the argument of a function; put it in parentheses twice",
-                matches!(args, FunctionArguments::Subquery(_)),
+                is_query,
             ),
         ])?;
         let no_args = FunctionArgumentList {
@@ -407,11 +449,27 @@ impl Checker<'_> {
                         && !can_ignore_nulls,
                 ),
             ])?,
-            FunctionKind::WindowAggregate { can_ignore_nulls } => refuse_for(&[(
-                "IGNORE NULLS and RESPECT NULLS on the aggregate function",
-                null_treatment.is_some() && !can_ignore_nulls,
-            )])?,
-            FunctionKind::Other => {}
+            FunctionKind::Aggregate(function) => refuse_for(&[
+                (
+                    "DISTINCT in the aggregate function",
+                    is_distinct
+                        && matches!(
+                            function.name(),
+                            "nth_value" | "approx_percentile_cont"
+                        ),
+                ),
+                (
+                    "ORDER BY in the aggregate function",
+                    is_ordered && function.name() == "any_value",
+                ),
+                (
+                    "IGNORE NULLS and RESPECT NULLS on the aggregate function",
+                    over.is_some()
+                        && null_treatment.is_some()
+                        && !function.supports_null_handling_clause(),
+                ),
+            ])?,
+            FunctionKind::Unknown => {}
         }
         if let Some(over) = over {
             let base = match over {
@@ -433,12 +491,12 @@ impl Checker<'_> {
     }
 
     /// The planner looks into the session's functions in this order.
-    fn function_kind(&self, name: &ObjectName, has_over: bool) -> FunctionKind {
+    fn function_kind(&self, name: &ObjectName, has_over: bool) -> FunctionKind<'_> {
         let [name] = name.0.as_slice() else {
-            return FunctionKind::Other;
+            return FunctionKind::Unknown;
         };
         let Some(name) = name.as_ident() else {
-            return FunctionKind::Other;
+            return FunctionKind::Unknown;
         };
         let name = match name.quote_style {
             Some(_) => name.value.clone(),
@@ -460,20 +518,16 @@ impl Checker<'_> {
                 resolves_names: false,
             };
         }
-        if !has_over {
-            return FunctionKind::Other;
+        let is_window = |function: &AggregateUDF| {
+            has_over
+                && matches!(function.name(), "first_value" | "last_value" | "nth_value")
+        };
+        let aggregate = self.state.aggregate_functions().get(name);
+        if let Some(function) = aggregate.filter(|function| !is_window(function)) {
+            return FunctionKind::Aggregate(function);
         }
-        let aggregate = self
-            .state
-            .aggregate_functions()
-            .get(name)
-            .filter(|function| {
-                !matches!(function.name(), "first_value" | "last_value" | "nth_value")
-            });
-        if let Some(function) = aggregate {
-            return FunctionKind::WindowAggregate {
-                can_ignore_nulls: function.supports_null_handling_clause(),
-            };
+        if !has_over {
+            return FunctionKind::Unknown;
         }
         match self.state.window_functions().get(name) {
             Some(function) => FunctionKind::Window {
@@ -487,7 +541,7 @@ impl Checker<'_> {
                         | "ntile"
                 ),
             },
-            None => FunctionKind::Other,
+            None => FunctionKind::Unknown,
         }
     }
 
@@ -580,6 +634,13 @@ impl Checker<'_> {
                     ExactNumberInfo::PrecisionAndScale(_, _) => true,
                 },
             )]),
+            DataType::Timestamp(_, TimezoneInfo::WithTimeZone | TimezoneInfo::Tz) => {
+                refuse(&[(
+                    "the time zone of a TIMESTAMP WITH TIME ZONE; set \
+                 datafusion.execution.time_zone first",
+                    self.state.config_options().execution.time_zone.is_none(),
+                )])
+            }
             DataType::Array(
                 ArrayElemTypeDef::AngleBracket(element)
                 | ArrayElemTypeDef::SquareBracket(element, _),
@@ -605,16 +666,31 @@ impl Checker<'_> {
     }
 }
 
-enum FunctionKind {
+enum FunctionKind<'a> {
     Scalar { resolves_names: bool },
     Window { can_ignore_nulls: bool },
-    WindowAggregate { can_ignore_nulls: bool },
-    Other,
+    Aggregate(&'a AggregateUDF),
+    Unknown,
 }
 
-fn is_interval_of_operation(expr: &Expr) -> bool {
-    match expr {
-        Expr::Interval(interval) => matches!(*interval.value, Expr::BinaryOp { .. }),
+/// Whether the planner puts a minus before `value` and leaves out the parts behind it.
+fn negates_one_part(value: &Expr, negated: bool) -> bool {
+    match value {
+        Expr::BinaryOp { left, right, .. } => {
+            negated || negates_one_part(left, false) || negates_one_part(right, false)
+        }
+        Expr::UnaryOp { op, expr } => {
+            negates_one_part(expr, negated != (*op == UnaryOperator::Minus))
+        }
+        Expr::Value(value) => match &value.value {
+            Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
+                let unit = text.trim().trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '+' | '-' | '.')
+                });
+                negated && !unit.trim_start().chars().all(char::is_alphabetic)
+            }
+            _ => false,
+        },
         _ => false,
     }
 }

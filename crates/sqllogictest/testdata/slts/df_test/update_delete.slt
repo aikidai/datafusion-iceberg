@@ -79,7 +79,7 @@ DELETE FROM default.default.changed_table WHERE id IN (SELECT id FROM default.de
 statement error
 UPDATE default.default.changed_table SET missing = 1
 
-statement error ignore a part of this statement: TABLESAMPLE
+statement error misread a part of this statement: TABLESAMPLE
 DELETE FROM default.default.changed_table TABLESAMPLE (10 PERCENT)
 
 statement error UPDATE sets column SCORE more than once

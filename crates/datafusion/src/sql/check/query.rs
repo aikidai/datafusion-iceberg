@@ -18,12 +18,12 @@
 use datafusion::common::not_impl_err;
 use datafusion::error::Result;
 use datafusion::sql::sqlparser::ast::{
-    Cte, Distinct, ExprWithAlias, ExprWithAliasAndOrderBy, FunctionArg, GroupByExpr,
-    Join, JoinConstraint, JoinOperator, LimitClause, NamedWindowDefinition,
-    NamedWindowExpr, ObjectNamePart, Offset, OrderBy, OrderByExpr, OrderByKind,
-    OrderByOptions, PipeOperator, Query, ReplaceSelectElement, ReplaceSelectItem, Select,
-    SelectFlavor, SelectInto, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    SetOperator, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
+    Cte, Distinct, Expr, ExprWithAlias, ExprWithAliasAndOrderBy, FunctionArg,
+    GroupByExpr, Ident, Join, JoinConstraint, JoinOperator, LimitClause,
+    NamedWindowDefinition, NamedWindowExpr, ObjectNamePart, Offset, OrderBy, OrderByExpr,
+    OrderByKind, OrderByOptions, PipeOperator, Query, Select, SelectFlavor, SelectInto,
+    SelectItem, SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier,
+    Spanned, TableAlias, TableAliasColumnDef, TableFactor, TableFunctionArgs,
     TableWithJoins, Values, WildcardAdditionalOptions, With,
 };
 
@@ -59,6 +59,15 @@ impl Checker<'_> {
             outer: scope.ctes,
         };
         let is_statement = scope.is_statement;
+        let is_by_position = |by: &OrderBy| match &by.kind {
+            OrderByKind::All(_) => true,
+            OrderByKind::Expressions(exprs) => {
+                exprs.iter().any(|by| matches!(by.expr, Expr::Value(_)))
+            }
+        };
+        let allows_moved_columns = is_statement
+            && pipe_operators.is_empty()
+            && !order_by.as_ref().is_some_and(is_by_position);
         let scope = Scope {
             ctes: Some(&ctes),
             ..scope.nested()
@@ -67,6 +76,7 @@ impl Checker<'_> {
             body,
             Scope {
                 is_statement,
+                allows_moved_columns,
                 ..scope
             },
         )?;
@@ -119,7 +129,13 @@ impl Checker<'_> {
                 materialized: _,
                 closing_paren_token: _,
             } = cte;
-            refuse(&[("FROM after a query in WITH", from.is_some())])?;
+            refuse(&[
+                ("FROM after a query in WITH", from.is_some()),
+                (
+                    "the quotes of a name with a dot in WITH",
+                    alias.name.value.contains('.'),
+                ),
+            ])?;
             self.table_alias(Some(alias))?;
             if *recursive {
                 check_recursive(query)?;
@@ -143,11 +159,15 @@ impl Checker<'_> {
         // Recursing into a long chain of set operations would overflow the stack.
         while let SetExpr::SetOperation {
             left,
-            op: _,
-            set_quantifier: _,
+            op,
+            set_quantifier,
             right,
         } = body
         {
+            refuse(&[(
+                "ALL after INTERSECT or EXCEPT",
+                *op != SetOperator::Union && is_all(*set_quantifier),
+            )])?;
             scope = scope.nested();
             self.set_expr(right, scope)?;
             body = left;
@@ -180,7 +200,7 @@ impl Checker<'_> {
     fn select(&self, select: &Select, scope: Scope) -> Result<()> {
         let Select {
             select_token: _,
-            optimizer_hints,
+            optimizer_hints: _,
             distinct,
             select_modifiers,
             top: _,
@@ -209,7 +229,6 @@ impl Checker<'_> {
                 "FROM without SELECT; add SELECT *",
                 *flavor == SelectFlavor::FromFirstNoSelect,
             ),
-            ("optimizer hints", !optimizer_hints.is_empty()),
             (
                 "modifiers after SELECT, such as STRAIGHT_JOIN",
                 select_modifiers.is_some(),
@@ -239,6 +258,28 @@ impl Checker<'_> {
                 ("INTO with several targets", targets.len() != 1),
             ])?;
         }
+        let has_star = |item: &SelectItem| matches!(item, SelectItem::Wildcard(_));
+        let has_star = projection.iter().any(has_star);
+        let groups_by_position = matches!(
+            group_by,
+            GroupByExpr::Expressions(exprs, _)
+                if exprs.iter().any(|expr| matches!(expr, Expr::Value(_)))
+        );
+        let allows_moved_columns =
+            scope.allows_moved_columns && into.is_none() && !groups_by_position;
+        let key = merged_key(from);
+        refuse(&[
+            (
+                "the key in * over a LEFT JOIN with USING; use ON, and coalesce(a.id, b.id) \
+                 for the key, or name the columns",
+                has_star && key == MergedKey::Lost,
+            ),
+            (
+                "the order of the columns in * over a join with USING or NATURAL; use ON, \
+                 and coalesce(a.id, b.id) for the key, or name the columns",
+                has_star && key == MergedKey::Moved && !allows_moved_columns,
+            ),
+        ])?;
         let scope = scope.nested();
         if let Some(Distinct::On(exprs)) = distinct {
             self.exprs(exprs, scope)?;
@@ -264,8 +305,11 @@ impl Checker<'_> {
     fn select_items(&self, items: &[SelectItem], scope: Scope) -> Result<()> {
         for item in items {
             match item {
+                SelectItem::ExprWithAlias { expr, alias } => {
+                    refuse_split_number(expr, alias)?;
+                    self.expr(expr, scope)?;
+                }
                 SelectItem::UnnamedExpr(expr)
-                | SelectItem::ExprWithAlias { expr, alias: _ }
                 | SelectItem::ExprWithAliases { expr, aliases: _ } => {
                     self.expr(expr, scope)?;
                 }
@@ -273,33 +317,9 @@ impl Checker<'_> {
                     if let SelectItemQualifiedWildcardKind::Expr(expr) = kind {
                         self.expr(expr, scope)?;
                     }
-                    self.wildcard(options, scope)?;
+                    wildcard(options)?;
                 }
-                SelectItem::Wildcard(options) => self.wildcard(options, scope)?,
-            }
-        }
-        Ok(())
-    }
-
-    fn wildcard(&self, options: &WildcardAdditionalOptions, scope: Scope) -> Result<()> {
-        let WildcardAdditionalOptions {
-            wildcard_token: _,
-            opt_ilike,
-            opt_exclude: _,
-            opt_except: _,
-            opt_replace,
-            opt_rename: _,
-            opt_alias: _,
-        } = options;
-        refuse(&[("ILIKE after *", opt_ilike.is_some())])?;
-        if let Some(ReplaceSelectItem { items }) = opt_replace {
-            for item in items {
-                let ReplaceSelectElement {
-                    expr,
-                    column_name: _,
-                    as_keyword: _,
-                } = item.as_ref();
-                self.expr(expr, scope)?;
+                SelectItem::Wildcard(options) => wildcard(options)?,
             }
         }
         Ok(())
@@ -347,13 +367,16 @@ impl Checker<'_> {
             } => {
                 for expr in full_table_exprs.iter().chain(group_by_expr) {
                     let ExprWithAliasAndOrderBy {
-                        expr: ExprWithAlias { expr, alias: _ },
+                        expr: ExprWithAlias { expr, alias },
                         order_by: OrderByOptions { sort, nulls_first },
                     } = expr;
                     refuse(&[(
                         "an order in |> AGGREGATE; use |> ORDER BY",
                         sort.is_some() || nulls_first.is_some(),
                     )])?;
+                    if let Some(alias) = alias {
+                        refuse_split_number(expr, alias)?;
+                    }
                     self.expr(expr, scope)?;
                 }
                 Ok(())
@@ -375,7 +398,14 @@ impl Checker<'_> {
                 }
                 Ok(())
             }
-            PipeOperator::Join(join) => self.join(join, scope),
+            PipeOperator::Join(join) => {
+                refuse(&[(
+                    "USING and NATURAL in |> JOIN; use ON, and coalesce(a.id, b.id) for the \
+                     key",
+                    join_key(&join.join_operator) != MergedKey::None,
+                )])?;
+                self.join(join, scope)
+            }
             PipeOperator::As { alias: _ }
             | PipeOperator::Set { .. }
             | PipeOperator::Drop { .. }
@@ -405,28 +435,28 @@ impl Checker<'_> {
         } = join;
         refuse(&[("GLOBAL JOIN", *global)])?;
         self.table_factor(relation, scope)?;
-        let (is_outer, constraint) = match join_operator {
-            JoinOperator::Left(constraint)
-            | JoinOperator::LeftOuter(constraint)
-            | JoinOperator::Right(constraint)
+        let (is_inner, takes_left_key, constraint) = match join_operator {
+            JoinOperator::Right(constraint)
             | JoinOperator::RightOuter(constraint)
-            | JoinOperator::FullOuter(constraint) => (true, constraint),
+            | JoinOperator::FullOuter(constraint) => (false, true, constraint),
             JoinOperator::Join(constraint)
             | JoinOperator::Inner(constraint)
             | JoinOperator::CrossJoin(constraint)
+            | JoinOperator::StraightJoin(constraint) => (true, false, constraint),
+            JoinOperator::Left(constraint)
+            | JoinOperator::LeftOuter(constraint)
             | JoinOperator::Semi(constraint)
             | JoinOperator::LeftSemi(constraint)
             | JoinOperator::RightSemi(constraint)
             | JoinOperator::Anti(constraint)
             | JoinOperator::LeftAnti(constraint)
-            | JoinOperator::RightAnti(constraint)
-            | JoinOperator::StraightJoin(constraint) => (false, constraint),
+            | JoinOperator::RightAnti(constraint) => (false, false, constraint),
             JoinOperator::AsOf {
                 match_condition,
                 constraint,
             } => {
                 self.expr(match_condition, scope)?;
-                (false, constraint)
+                (false, false, constraint)
             }
             JoinOperator::CrossApply
             | JoinOperator::OuterApply
@@ -437,10 +467,16 @@ impl Checker<'_> {
         match constraint {
             JoinConstraint::On(expr) => self.expr(expr, scope),
             // Without common columns, the planner makes it a cross join.
-            JoinConstraint::Natural => {
-                refuse(&[("NATURAL in an outer join; use USING", is_outer)])
-            }
-            JoinConstraint::Using(_) | JoinConstraint::None => Ok(()),
+            JoinConstraint::Natural => refuse(&[(
+                "NATURAL in an outer, semi or anti join; use ON, and coalesce(a.id, b.id) for \
+                 the key",
+                !is_inner,
+            )]),
+            JoinConstraint::Using(_) => refuse(&[(
+                "USING in a RIGHT or FULL JOIN; use ON, and coalesce(a.id, b.id) for the key",
+                takes_left_key,
+            )]),
+            JoinConstraint::None => Ok(()),
         }
     }
 
@@ -566,6 +602,76 @@ impl Checker<'_> {
     }
 }
 
+fn wildcard(options: &WildcardAdditionalOptions) -> Result<()> {
+    let WildcardAdditionalOptions {
+        wildcard_token: _,
+        opt_ilike,
+        opt_exclude: _,
+        opt_except: _,
+        opt_replace,
+        opt_rename: _,
+        opt_alias: _,
+    } = options;
+    refuse(&[
+        ("ILIKE after *", opt_ilike.is_some()),
+        // It does nothing for a name that isn't a column.
+        ("REPLACE after *; name the columns", opt_replace.is_some()),
+    ])
+}
+
+/// The parser takes `1_000` for the number 1 with the alias `_000`.
+fn refuse_split_number(expr: &Expr, alias: &Ident) -> Result<()> {
+    let is_split = expr.span().end == alias.span.start
+        && alias.quote_style.is_none()
+        && alias.value.starts_with('_');
+    refuse(&[("an underscore in a number", is_split)])
+}
+
+fn is_all(quantifier: SetQuantifier) -> bool {
+    matches!(quantifier, SetQuantifier::All | SetQuantifier::AllByName)
+}
+
+/// What the planner does with the key of a join with `USING` in `*`: it takes it from the
+/// table whose name sorts first.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum MergedKey {
+    None,
+    Moved,
+    Lost,
+}
+
+fn join_key(operator: &JoinOperator) -> MergedKey {
+    let (key, constraint) = match operator {
+        JoinOperator::Join(constraint) | JoinOperator::Inner(constraint) => {
+            (MergedKey::Moved, constraint)
+        }
+        JoinOperator::Left(constraint)
+        | JoinOperator::LeftOuter(constraint)
+        | JoinOperator::AsOf { constraint, .. } => (MergedKey::Lost, constraint),
+        _ => return MergedKey::None,
+    };
+    match constraint {
+        JoinConstraint::Using(_) | JoinConstraint::Natural => key,
+        JoinConstraint::On(_) | JoinConstraint::None => MergedKey::None,
+    }
+}
+
+fn merged_key(tables: &[TableWithJoins]) -> MergedKey {
+    let nested = |relation: &TableFactor| match relation {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => merged_key(std::slice::from_ref(table_with_joins)),
+        _ => MergedKey::None,
+    };
+    let keys = tables.iter().flat_map(|table| {
+        let joins = table.joins.iter();
+        let joins =
+            joins.map(|join| join_key(&join.join_operator).max(nested(&join.relation)));
+        joins.chain([nested(&table.relation)])
+    });
+    keys.max().unwrap_or(MergedKey::None)
+}
+
 /// The planner takes only the two sides from a `UNION` in `WITH RECURSIVE`.
 fn check_recursive(query: &Query) -> Result<()> {
     let Query {
@@ -588,6 +694,18 @@ fn check_recursive(query: &Query) -> Result<()> {
             ..
         }
     );
+    refuse(&[(
+        "BY NAME in WITH RECURSIVE",
+        matches!(
+            **body,
+            SetExpr::SetOperation {
+                set_quantifier: SetQuantifier::ByName
+                    | SetQuantifier::AllByName
+                    | SetQuantifier::DistinctByName,
+                ..
+            }
+        ),
+    )])?;
     if is_union
         && (with.is_some()
             || limit_clause.is_some()

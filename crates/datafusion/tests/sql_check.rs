@@ -20,11 +20,22 @@
 
 use std::error::Error;
 
+use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use datafusion::common::config::Dialect;
-use datafusion::execution::SessionState;
 use datafusion::execution::context::SessionContext;
+use datafusion::logical_expr::LogicalPlan;
 use datafusion::sql::parser::Statement;
 use iceberg_datafusion::sql::check_statement;
+
+#[rustfmt::skip]
+const TABLES: &[&str] = &[
+    "t (id INT, v INT, name TEXT, tags INT[], st STRUCT<v INT>, d TIMESTAMP) AS VALUES (1, 5, 'anna', [1, 2], named_struct('v', 1), TIMESTAMP '2020-01-04T05:00:00'), (2, 7, 'banana', [3], named_struct('v', 2), TIMESTAMP '2020-01-02T10:00:00'), (2, 6, 'a', NULL, NULL, TIMESTAMP '2020-01-03T09:00:00'), (3, NULL, NULL, [3, 4], named_struct('v', 9), TIMESTAMP '2020-01-01T00:00:00')",
+    "s (id INT, v INT, name TEXT, tags INT[], st STRUCT<v INT>, d TIMESTAMP) AS VALUES (1, 8, 'x', [1], named_struct('v', 1), TIMESTAMP '2020-01-01T00:00:00'), (3, 4, 'y', [1], named_struct('v', 1), TIMESTAMP '2020-01-01T00:00:00'), (4, 7, 'z', [1], named_struct('v', 1), TIMESTAMP '2020-01-01T00:00:00')",
+    "u (x INT) AS VALUES (1), (4)",
+    "dflt (id INT, v INT, \"default\" INT) AS VALUES (1, 2, 3)",
+    "a (x INT, id INT) AS VALUES (10, 1), (20, 2)",
+    "b (id INT, y INT) AS VALUES (1, 100), (3, 300)",
+];
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -42,8 +53,13 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("Query.fetch, recursive", "", "WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL SELECT 2 FETCH FIRST 1 ROW ONLY) SELECT * FROM c"),
     ("Query.with, recursive", "", "SELECT (WITH RECURSIVE c AS (WITH s AS (SELECT 7 AS id) SELECT 1 AS x UNION ALL SELECT id FROM s) SELECT max(x) FROM c) FROM s"),
     ("Query.pipe_operators, recursive", "BigQuery", "WITH RECURSIVE c AS (SELECT 1 AS x UNION ALL SELECT 2 |> WHERE x = 1) SELECT * FROM c"),
+    ("SetExpr::SetOperation, recursive", "", "WITH RECURSIVE c AS (SELECT 1 AS x, 2 AS y UNION ALL BY NAME SELECT 3 AS y, 4 AS x) SELECT * FROM c"),
+    ("SetExpr::SetOperation, recursive", "", "WITH RECURSIVE c AS (SELECT 1 AS x, 2 AS y UNION BY NAME SELECT 3 AS y, 4 AS x) SELECT * FROM c"),
+    ("TableAlias.name, WITH", "", "WITH \"a.b\" AS (SELECT 1 AS x) SELECT * FROM a.b"),
+    ("SetExpr::SetOperation, ALL", "", "SELECT id FROM t INTERSECT ALL SELECT id FROM s"),
+    ("SetExpr::SetOperation, ALL", "", "SELECT id FROM t EXCEPT ALL SELECT id FROM s"),
+    ("SetExpr::SetOperation, ALL", "", "SELECT id FROM t UNION SELECT id FROM s EXCEPT ALL SELECT x FROM u"),
     ("Select.flavor", "", "FROM t"),
-    ("Select.optimizer_hints", "MySQL", "SELECT /*+ NO_INDEX_MERGE(t) */ id FROM t"),
     ("Select.select_modifiers", "MySQL", "SELECT STRAIGHT_JOIN id FROM t"),
     ("Select.exclude", "Redshift", "SELECT *, 1 AS x EXCLUDE id FROM t"),
     ("Select.prewhere", "ClickHouse", "SELECT * FROM t PREWHERE id = 1"),
@@ -57,10 +73,42 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("SelectInto.unlogged", "", "SELECT id INTO UNLOGGED x FROM t"),
     ("Select.into, set operation", "", "SELECT id INTO x FROM t UNION ALL SELECT 1"),
     ("WildcardAdditionalOptions.opt_ilike", "Snowflake", "SELECT * ILIKE '%i%' FROM t"),
+    ("WildcardAdditionalOptions.opt_replace", "", "SELECT * REPLACE (0 AS nosuch) FROM t"),
+    ("WildcardAdditionalOptions.opt_replace", "", "SELECT t.* REPLACE (0 AS nosuch) FROM t"),
+    ("SelectItem::ExprWithAlias, number", "", "SELECT 1_000"),
+    ("SelectItem::ExprWithAlias, number", "", "SELECT v + 1_0 FROM t"),
     ("ExprWithAliasAndOrderBy.order_by", "BigQuery", "SELECT * FROM t |> AGGREGATE count(*) AS n DESC GROUP BY id"),
     ("ExprWithAliasAndOrderBy.order_by", "BigQuery", "SELECT * FROM t |> AGGREGATE count(*) AS n GROUP BY id DESC"),
+    ("ExprWithAliasAndOrderBy.expr, number", "BigQuery", "SELECT * FROM t |> AGGREGATE sum(v) + 1_0"),
     ("Join.global", "ClickHouse", "SELECT * FROM t GLOBAL JOIN s ON t.id = s.id"),
     ("Join, NATURAL", "", "SELECT * FROM t NATURAL LEFT JOIN u"),
+    ("Join, NATURAL", "", "SELECT * FROM t NATURAL RIGHT JOIN u"),
+    ("Join, NATURAL", "", "SELECT * FROM t NATURAL FULL JOIN u"),
+    ("Join, NATURAL", "", "SELECT * FROM t NATURAL LEFT SEMI JOIN u"),
+    ("Join, NATURAL", "", "SELECT * FROM t NATURAL LEFT ANTI JOIN u"),
+    ("Join, NATURAL", "", "SELECT id FROM t NATURAL LEFT JOIN u"),
+    ("Join, USING, RIGHT", "", "SELECT id, x, y FROM a RIGHT JOIN b USING (id)"),
+    ("Join, USING, FULL", "", "SELECT id, x, y FROM a FULL JOIN b USING (id)"),
+    ("Join, USING, LEFT, *", "", "SELECT * FROM a LEFT JOIN b USING (id)"),
+    ("Join, USING, LEFT, *", "", "SELECT * EXCLUDE (x) FROM a LEFT JOIN b USING (id)"),
+    ("Join, USING, LEFT, *", "", "SELECT * FROM (a LEFT JOIN b USING (id)) CROSS JOIN u"),
+    ("Join, USING, LEFT, *", "", "SELECT * FROM u, a LEFT JOIN b USING (id)"),
+    ("Join, USING, LEFT, *", "", "SELECT * FROM u CROSS JOIN (a LEFT JOIN b USING (id))"),
+    ("Join, USING, *", "", "SELECT * FROM (SELECT * FROM a JOIN b USING (id)) AS q (i, j, k)"),
+    ("Join, USING, *", "", "WITH q (i, j, k) AS (SELECT * FROM a JOIN b USING (id)) SELECT * FROM q"),
+    ("Join, USING, *", "", "SELECT * FROM a JOIN b USING (id) UNION ALL SELECT 1, 2, 3"),
+    ("Join, USING, *", "", "SELECT 1, 2, 3 UNION ALL SELECT * FROM a JOIN b USING (id)"),
+    ("Join, USING, *", "", "SELECT * FROM a JOIN b USING (id) ORDER BY 1"),
+    ("Join, USING, *", "DuckDB", "SELECT * FROM a JOIN b USING (id) ORDER BY ALL"),
+    ("Join, USING, *", "", "SELECT * FROM a JOIN b USING (id) GROUP BY 1, 2, 3"),
+    ("Join, USING, *", "", "SELECT * INTO q FROM a JOIN b USING (id)"),
+    ("Join, USING, *", "BigQuery", "SELECT * FROM a JOIN b USING (id) |> AS q"),
+    ("Join, USING, *", "", "INSERT INTO dflt SELECT * FROM a JOIN b USING (id)"),
+    ("Join, USING, *", "", "CREATE TABLE q AS SELECT * FROM a JOIN b USING (id)"),
+    ("Join, USING, *", "", "MERGE INTO t USING (SELECT * FROM a JOIN b USING (id)) AS q (i, j, k) ON t.id = q.i WHEN MATCHED THEN DELETE"),
+    ("Join, NATURAL, *", "", "INSERT INTO dflt SELECT * FROM a NATURAL JOIN b"),
+    ("Join, USING, |>", "BigQuery", "SELECT * FROM a |> JOIN b USING (id)"),
+    ("Join, USING, |>", "BigQuery", "SELECT * FROM a |> LEFT JOIN b USING (id)"),
     ("TableFactor::Table.sample", "", "SELECT * FROM t TABLESAMPLE (10 PERCENT)"),
     ("TableFactor::Table.sample", "", "SELECT * FROM t WHERE id IN (SELECT id FROM s TABLESAMPLE (10 PERCENT))"),
     ("TableFactor::Table.sample", "", "WITH c AS (SELECT * FROM s TABLESAMPLE (1 ROWS)) SELECT * FROM c"),
@@ -106,7 +154,13 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("Function.null_treatment, aggregate window", "", "SELECT sum(v) IGNORE NULLS OVER () FROM t"),
     ("FunctionArgumentList.duplicate_treatment, scalar", "", "SELECT abs(DISTINCT v) FROM t"),
     ("FunctionArgumentList.duplicate_treatment, window", "", "SELECT lag(DISTINCT v) OVER (ORDER BY v) FROM t"),
+    ("FunctionArgumentList.duplicate_treatment, aggregate", "", "SELECT nth_value(DISTINCT v, 2 ORDER BY v) FROM t"),
+    ("FunctionArgumentList.duplicate_treatment, aggregate", "", "SELECT approx_percentile_cont(DISTINCT v, 0.5) FROM t"),
+    ("FunctionArgumentList.duplicate_treatment, aggregate", "", "SELECT approx_percentile_cont(DISTINCT 0.5) WITHIN GROUP (ORDER BY v) FROM t"),
+    ("FunctionArgumentList.duplicate_treatment, index", "", "SELECT array_agg(DISTINCT id ORDER BY id)[3] FROM t"),
+    ("FunctionArgumentList.duplicate_treatment, index", "", "SELECT (array_agg(DISTINCT id ORDER BY id))[3] FROM t"),
     ("FunctionArgumentList.clauses, scalar", "", "SELECT abs(v ORDER BY id) FROM t"),
+    ("FunctionArgumentList.clauses, any_value", "", "SELECT any_value(v ORDER BY v DESC) FROM t"),
     ("FunctionArg::Named, unnest", "", "SELECT unnest(x => tags) FROM t"),
     ("FunctionArg::Named, higher-order", "DuckDB", "SELECT array_transform(x => tags, e -> e) FROM t"),
     ("FunctionArg::Named, map", "", "SELECT make_map(b => 'a', a => v) FROM t"),
@@ -116,6 +170,9 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("Expr::Array, parameter of lambda", "DuckDB", "SELECT array_transform(tags, v -> [v]) FROM t"),
     ("Expr::Array, parameter of lambda", "DuckDB", "SELECT array_transform(tags, st -> [abs(st.v)]) FROM t"),
     ("Expr::Interval, minus", "MySQL", "SELECT - INTERVAL 1 + 1 DAY"),
+    ("Expr::Interval, minus", "", "SELECT - INTERVAL '1 month 2 days'"),
+    ("Expr::Interval, minus", "", "SELECT INTERVAL -'1 month 2 days'"),
+    ("Expr::Interval, minus", "", "SELECT d - - INTERVAL '1 day 2 hours' FROM t"),
     ("Expr::Identifier, DEFAULT", "", "UPDATE dflt SET v = DEFAULT"),
     ("Expr::Identifier, DEFAULT", "", "UPDATE dflt SET v = (DEFAULT)"),
     ("Expr::Identifier, DEFAULT", "", "MERGE INTO dflt USING s ON dflt.id = s.id WHEN MATCHED THEN UPDATE SET v = DEFAULT"),
@@ -125,6 +182,10 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("DataType::String", "BigQuery", "SELECT CAST(name AS STRING(2)) FROM t"),
     ("DataType::Varchar", "", "CREATE TABLE x (a VARCHAR(2)[])"),
     ("DataType::Float", "", "SELECT CAST(v AS FLOAT(53)) FROM t"),
+    ("DataType::Timestamp, zone", "", "SELECT CAST('2020-01-01 12:00:00+02' AS TIMESTAMP WITH TIME ZONE)"),
+    ("DataType::Timestamp, zone", "", "SELECT TIMESTAMPTZ '2020-01-01 12:00:00+02'"),
+    ("DataType::Timestamp, zone", "", "SELECT d::TIMESTAMPTZ FROM t"),
+    ("DataType::Timestamp, zone", "", "CREATE TABLE x (a TIMESTAMPTZ)"),
     ("StructField.options", "BigQuery", "SELECT CAST(NULL AS STRUCT<a INT OPTIONS(description = 'x')>)"),
     ("Update.table, alias", "", "UPDATE u AS y (z) SET x = y.z"),
     ("Update.table, joins", "", "UPDATE t JOIN s ON t.id = s.id SET v = 0"),
@@ -178,6 +239,22 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("CreateIndex.predicate", "", "CREATE INDEX i ON t (id) WHERE id > 1"),
     ("CreateIndex.include", "", "CREATE INDEX i ON t (id) INCLUDE (v)"),
     ("CreateIndex.concurrently", "", "CREATE INDEX CONCURRENTLY i ON t (id)"),
+    ("Update.selection", "", "UPDATE t SET v = 0 WHERE abs(DISTINCT v) = 1"),
+    ("SetExpr::SetOperation.right", "", "SELECT id FROM t UNION ALL SELECT abs(DISTINCT id) FROM s"),
+    ("Select.having", "", "SELECT id FROM t GROUP BY id HAVING abs(DISTINCT id) = 1"),
+    ("Select.qualify", "", "SELECT id FROM t QUALIFY abs(DISTINCT row_number() OVER ()) = 1"),
+    ("Select.group_by", "", "SELECT count(*) FROM t GROUP BY abs(DISTINCT id)"),
+    ("Select.named_window", "", "SELECT sum(v) OVER w FROM t WINDOW w AS (PARTITION BY abs(DISTINCT id))"),
+    ("WindowSpec.partition_by", "", "SELECT sum(v) OVER (PARTITION BY abs(DISTINCT id)) FROM t"),
+    ("WindowSpec.order_by", "", "SELECT sum(v) OVER (ORDER BY abs(DISTINCT id)) FROM t"),
+    ("Join.join_operator, ON", "", "SELECT * FROM t JOIN s ON t.id = abs(DISTINCT s.id)"),
+    ("Query.order_by", "", "SELECT id FROM t ORDER BY abs(DISTINCT id)"),
+    ("LimitClause.limit", "", "SELECT id FROM t LIMIT abs(DISTINCT 1)"),
+    ("LimitClause.offset", "", "SELECT id FROM t LIMIT 1 OFFSET abs(DISTINCT 1)"),
+    ("Expr::Case.operand", "", "SELECT CASE abs(DISTINCT v) WHEN 1 THEN 2 END FROM t"),
+    ("Expr::Case.conditions", "", "SELECT CASE WHEN abs(DISTINCT v) = 1 THEN 2 END FROM t"),
+    ("Expr::Case.conditions", "", "SELECT CASE WHEN v = 1 THEN abs(DISTINCT v) END FROM t"),
+    ("Expr::Case.else_result", "", "SELECT CASE WHEN v = 1 THEN 2 ELSE abs(DISTINCT v) END FROM t"),
 ];
 /// `check_statement` leaves these to DataFusion.
 #[rustfmt::skip]
@@ -262,74 +339,92 @@ const REFUSED_BY_DATAFUSION: &[(&str, &str, &str)] = &[
     ("Statement::AlterTable", "", "ALTER TABLE t ADD COLUMN x INT"),
 ];
 
-/// Valid statements, which `check_statement` must not refuse.
+/// The rows are in the statement's order, or sorted if it has none.
 #[rustfmt::skip]
-const HONORED: &[(&str, &str)] = &[
-    ("", "SELECT 1"),
-    ("", "SELECT DISTINCT id, v + 1 AS x FROM t WHERE v > 1 AND name LIKE 'a%' ESCAPE '!' OR v IS NULL ORDER BY x DESC NULLS LAST LIMIT 10 OFFSET 5"),
-    ("", "SELECT ALL id FROM t"),
-    ("", "SELECT DISTINCT ON (id) id, v FROM t ORDER BY id, v"),
-    ("", "SELECT * EXCLUDE (id) FROM t"),
-    ("BigQuery", "SELECT * EXCEPT (id) REPLACE (v + 1 AS v) FROM t"),
-    ("", "SELECT t.*, s.id AS sid FROM t JOIN s ON t.id = s.id LEFT JOIN u ON u.x = t.id"),
-    ("", "SELECT * FROM t JOIN s USING (id) FULL OUTER JOIN u ON true CROSS JOIN u AS w"),
-    ("", "SELECT * FROM t NATURAL JOIN s"),
-    ("", "SELECT * FROM t LEFT SEMI JOIN s ON t.id = s.id"),
-    ("", "SELECT * FROM t LEFT ANTI JOIN s ON t.id = s.id"),
-    ("", "SELECT * FROM t, s AS x WHERE t.id = x.id"),
-    ("", "SELECT * FROM (t JOIN s ON t.id = s.id) JOIN u ON u.x = t.id"),
-    ("", "SELECT * FROM t, LATERAL (SELECT * FROM s WHERE s.id = t.id) AS x"),
-    ("", "SELECT * FROM t CROSS JOIN LATERAL generate_series(1, 3) AS g(i)"),
-    ("", "SELECT * FROM (SELECT id FROM t) AS x (a) WHERE a IN (SELECT id FROM s) AND NOT EXISTS (SELECT 1 FROM u WHERE u.x = a)"),
-    ("", "WITH a AS (SELECT id FROM t), b (y) AS (SELECT id FROM a) SELECT * FROM a JOIN b ON a.id = b.y"),
-    ("PostgreSQL", "WITH a AS MATERIALIZED (SELECT id FROM t) SELECT * FROM a, a AS b"),
-    ("", "WITH a AS (SELECT id FROM t) SELECT ARRAY[id, 1], ARRAY[(SELECT max(id) FROM s)] FROM a"),
-    ("", "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c ORDER BY n LIMIT 3"),
-    ("", "WITH RECURSIVE a AS (SELECT id FROM t LIMIT 3) SELECT * FROM a"),
-    ("", "WITH RECURSIVE a AS ((SELECT 1 AS x UNION ALL SELECT 2 LIMIT 1)) SELECT * FROM a"),
-    ("", "SELECT id FROM t UNION ALL SELECT id FROM s UNION SELECT x FROM u ORDER BY id"),
-    ("", "SELECT id FROM t EXCEPT SELECT id FROM s INTERSECT SELECT x FROM u"),
-    ("", "(SELECT id FROM t LIMIT 1) UNION BY NAME (SELECT id, v FROM s)"),
-    ("", "VALUES (1, 'a'), (2, 'b')"),
-    ("", "SELECT * FROM (VALUES (1, 'a')) AS x (n, s)"),
-    ("", "SELECT id, count(*), sum(v), avg(v) FROM t GROUP BY id HAVING count(*) > 1"),
-    ("", "SELECT id, count(*) FROM t GROUP BY ALL"),
-    ("", "SELECT count(DISTINCT v), count(DISTINCT v) FILTER (WHERE id > 1), sum(ALL v) FROM t"),
-    ("", "SELECT count(*) FILTER (WHERE id > 1), string_agg(name, ',' ORDER BY id DESC), array_agg(v ORDER BY v) FROM t"),
-    ("", "SELECT first_value(v ORDER BY id) IGNORE NULLS, last_value(v ORDER BY id) RESPECT NULLS FROM t"),
-    ("", "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v), approx_percentile_cont(v, 0.9), median(v) FROM t"),
-    ("", "SELECT id, name, sum(v), grouping(id) FROM t GROUP BY GROUPING SETS ((id), (id, name), ())"),
-    ("", "SELECT id, sum(v) FROM t GROUP BY ROLLUP (id)"),
-    ("", "SELECT id, name, sum(v) FROM t GROUP BY CUBE (id, name)"),
-    ("", "SELECT row_number() OVER (PARTITION BY id ORDER BY v), sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t"),
-    ("", "SELECT sum(v) FILTER (WHERE id > 1) OVER (PARTITION BY id), count(DISTINCT v) OVER () FROM t"),
-    ("", "SELECT lag(v, 1, 0) IGNORE NULLS OVER (ORDER BY id), first_value(v) IGNORE NULLS OVER (ORDER BY id) FROM t"),
-    ("", "SELECT sum(v) OVER w, rank() OVER (w ORDER BY v) FROM t WINDOW w AS (PARTITION BY id) ORDER BY max(v) OVER w"),
-    ("", "SELECT sum(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) FROM t"),
-    ("", "SELECT id FROM t QUALIFY row_number() OVER (PARTITION BY id ORDER BY v) = 1"),
-    ("", "SELECT id FROM t WINDOW w AS (PARTITION BY id ORDER BY v) QUALIFY row_number() OVER w = 1"),
-    ("", "SELECT id, unnest(tags) FROM t"),
+const HONORED: &[(&str, &str, &[&str])] = &[
+    ("", "SELECT 1", &["1"]),
+    ("", "SELECT DISTINCT id, v + 1 AS x FROM t WHERE v > 5 AND name LIKE 'a%' OR v IS NULL ORDER BY x DESC NULLS LAST LIMIT 2 OFFSET 1", &["3 | NULL"]),
+    ("", "SELECT ALL id FROM t", &["1", "2", "2", "3"]),
+    ("", "SELECT DISTINCT ON (id) id, v FROM t ORDER BY id, v", &["1 | 5", "2 | 6", "3 | NULL"]),
+    ("", "SELECT * EXCLUDE (id) FROM t", &["5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00", "6 | a | NULL | NULL | 2020-01-03T09:00:00", "7 | banana | [3] | {v: 2} | 2020-01-02T10:00:00", "NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00"]),
+    ("BigQuery", "SELECT * EXCEPT (id, tags) FROM t", &["5 | anna | {v: 1} | 2020-01-04T05:00:00", "6 | a | NULL | 2020-01-03T09:00:00", "7 | banana | {v: 2} | 2020-01-02T10:00:00", "NULL | NULL | {v: 9} | 2020-01-01T00:00:00"]),
+    ("", "SELECT t.*, s.id AS sid FROM t JOIN s ON t.id = s.id LEFT JOIN u ON u.x = t.id", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 1", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 3"]),
+    ("", "SELECT * FROM a JOIN b USING (id)", &["10 | 1 | 100"]),
+    ("", "SELECT * FROM a NATURAL JOIN b", &["10 | 1 | 100"]),
+    ("", "SELECT * FROM a JOIN b USING (id) ORDER BY id LIMIT 1", &["10 | 1 | 100"]),
+    ("", "SELECT id, a.id AS aid, x, y FROM a LEFT JOIN b USING (id)", &["1 | 1 | 10 | 100", "2 | 2 | 20 | NULL"]),
+    ("", "SELECT a.*, y FROM a LEFT JOIN b USING (id)", &["10 | 1 | 100", "20 | 2 | NULL"]),
+    ("", "SELECT b.*, x FROM a JOIN b USING (id)", &["1 | 100 | 10"]),
+    ("", "SELECT * FROM a LEFT SEMI JOIN b USING (id)", &["10 | 1"]),
+    ("", "SELECT * FROM a RIGHT ANTI JOIN b USING (id)", &["3 | 300"]),
+    ("", "SELECT coalesce(a.id, b.id), x, y FROM a FULL JOIN b ON a.id = b.id", &["1 | 10 | 100", "2 | 20 | NULL", "3 | NULL | 300"]),
+    ("", "SELECT * FROM a RIGHT JOIN b ON a.id = b.id", &["10 | 1 | 1 | 100", "NULL | NULL | 3 | 300"]),
+    ("", "SELECT * FROM t LEFT SEMI JOIN s ON t.id = s.id", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00"]),
+    ("", "SELECT * FROM t LEFT ANTI JOIN s ON t.id = s.id", &["2 | 6 | a | NULL | NULL | 2020-01-03T09:00:00", "2 | 7 | banana | [3] | {v: 2} | 2020-01-02T10:00:00"]),
+    ("", "SELECT * FROM t, s AS x WHERE t.id = x.id", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 1 | 8 | x | [1] | {v: 1} | 2020-01-01T00:00:00", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 3 | 4 | y | [1] | {v: 1} | 2020-01-01T00:00:00"]),
+    ("", "SELECT * FROM (t JOIN s ON t.id = s.id) JOIN u ON u.x = t.id", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 1 | 8 | x | [1] | {v: 1} | 2020-01-01T00:00:00 | 1"]),
+    ("", "SELECT * FROM t, LATERAL (SELECT * FROM s WHERE s.id = t.id) AS x", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 1 | 8 | x | [1] | {v: 1} | 2020-01-01T00:00:00", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 3 | 4 | y | [1] | {v: 1} | 2020-01-01T00:00:00"]),
+    ("", "SELECT * FROM t CROSS JOIN LATERAL generate_series(1, 3) AS g(i)", &["1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 1", "1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 2", "1 | 5 | anna | [1, 2] | {v: 1} | 2020-01-04T05:00:00 | 3", "2 | 6 | a | NULL | NULL | 2020-01-03T09:00:00 | 1", "2 | 6 | a | NULL | NULL | 2020-01-03T09:00:00 | 2", "2 | 6 | a | NULL | NULL | 2020-01-03T09:00:00 | 3", "2 | 7 | banana | [3] | {v: 2} | 2020-01-02T10:00:00 | 1", "2 | 7 | banana | [3] | {v: 2} | 2020-01-02T10:00:00 | 2", "2 | 7 | banana | [3] | {v: 2} | 2020-01-02T10:00:00 | 3", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 1", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 2", "3 | NULL | NULL | [3, 4] | {v: 9} | 2020-01-01T00:00:00 | 3"]),
+    ("", "SELECT * FROM (SELECT id FROM t) AS x (a) WHERE a IN (SELECT id FROM s) AND NOT EXISTS (SELECT 1 FROM u WHERE u.x = a)", &["3"]),
+    ("", "WITH a AS (SELECT id FROM t), b (y) AS (SELECT id FROM a) SELECT * FROM a JOIN b ON a.id = b.y", &["1 | 1", "2 | 2", "2 | 2", "2 | 2", "2 | 2", "3 | 3"]),
+    ("PostgreSQL", "WITH a AS MATERIALIZED (SELECT id FROM t) SELECT * FROM a, a AS b", &["1 | 1", "1 | 2", "1 | 2", "1 | 3", "2 | 1", "2 | 1", "2 | 2", "2 | 2", "2 | 2", "2 | 2", "2 | 3", "2 | 3", "3 | 1", "3 | 2", "3 | 2", "3 | 3"]),
+    ("", "WITH a AS (SELECT id FROM t) SELECT ARRAY[id, 1], ARRAY[(SELECT max(v) FROM s)] FROM a", &["[1, 1] | [8]", "[2, 1] | [8]", "[2, 1] | [8]", "[3, 1] | [8]"]),
+    ("", "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 5) SELECT * FROM c ORDER BY n LIMIT 3", &["1", "2", "3"]),
+    ("", "WITH RECURSIVE a AS (SELECT id FROM t LIMIT 3) SELECT * FROM a", &["1", "2", "2"]),
+    ("", "WITH RECURSIVE a AS ((SELECT 1 AS x UNION ALL SELECT 1 LIMIT 1)) SELECT * FROM a", &["1"]),
+    ("", "SELECT id FROM t UNION SELECT id FROM s UNION ALL SELECT x FROM u ORDER BY id", &["1", "1", "2", "3", "4", "4"]),
+    ("", "SELECT id FROM t EXCEPT SELECT id FROM s INTERSECT SELECT x FROM u", &["2", "3"]),
+    ("", "(SELECT v, id FROM t LIMIT 1) UNION BY NAME (SELECT id, v FROM s)", &["4 | 3", "5 | 1", "7 | 4", "8 | 1"]),
+    ("", "VALUES (1, 'a'), (2, 'b')", &["1 | a", "2 | b"]),
+    ("", "SELECT * FROM (VALUES (1, 'a')) AS x (n, s)", &["1 | a"]),
+    ("", "SELECT id, count(*), sum(v), avg(v) FROM t GROUP BY id HAVING count(v) > 1", &["2 | 2 | 13 | 6.5"]),
+    ("", "SELECT id, count(*) FROM t GROUP BY ALL", &["1 | 1", "2 | 2", "3 | 1"]),
+    ("", "SELECT count(DISTINCT id), count(DISTINCT id) FILTER (WHERE v > 5), sum(ALL id), sum(DISTINCT id) FROM t", &["3 | 1 | 8 | 6"]),
+    ("", "SELECT count(*) FILTER (WHERE id > 1), string_agg(name, ',' ORDER BY d DESC), array_agg(v ORDER BY v DESC NULLS LAST) FROM t", &["3 | anna,a,banana | [7, 6, 5, NULL]"]),
+    ("", "SELECT first_value(v ORDER BY d) IGNORE NULLS, last_value(v ORDER BY d DESC) RESPECT NULLS, nth_value(v, 2 ORDER BY d) FROM t", &["7 | NULL | 7"]),
+    ("", "SELECT percentile_cont(0.25) WITHIN GROUP (ORDER BY v DESC), approx_percentile_cont(v, 1.0), median(v) FROM t", &["6.5 | 7.0 | 6.0"]),
+    ("", "SELECT id, name, sum(v), grouping(id) FROM t GROUP BY GROUPING SETS ((id), (id, name), ())", &["1 | NULL | 5 | 0", "1 | anna | 5 | 0", "2 | NULL | 13 | 0", "2 | a | 6 | 0", "2 | banana | 7 | 0", "3 | NULL | NULL | 0", "3 | NULL | NULL | 0", "NULL | NULL | 18 | 1"]),
+    ("", "SELECT id, sum(v) FROM t GROUP BY ROLLUP (id)", &["1 | 5", "2 | 13", "3 | NULL", "NULL | 18"]),
+    ("", "SELECT id, name, sum(v) FROM t GROUP BY CUBE (id, name)", &["1 | NULL | 5", "1 | anna | 5", "2 | NULL | 13", "2 | a | 6", "2 | banana | 7", "3 | NULL | NULL", "3 | NULL | NULL", "NULL | NULL | 18", "NULL | NULL | NULL", "NULL | a | 6", "NULL | anna | 5", "NULL | banana | 7"]),
+    ("", "SELECT id, v, row_number() OVER (PARTITION BY id ORDER BY v DESC), sum(v) OVER (ORDER BY id, v DESC ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t", &["1 | 5 | 1 | 5", "2 | 6 | 2 | 13", "2 | 7 | 1 | 12", "3 | NULL | 1 | 6"]),
+    ("", "SELECT id, sum(v) FILTER (WHERE v > 5) OVER (PARTITION BY id), count(DISTINCT v) OVER () FROM t", &["1 | NULL | 3", "2 | 13 | 3", "2 | 13 | 3", "3 | NULL | 3"]),
+    ("", "SELECT id, lag(v, 1, 0) IGNORE NULLS OVER (ORDER BY d), first_value(v) IGNORE NULLS OVER (ORDER BY d DESC), nth_value(v, 2) RESPECT NULLS OVER (ORDER BY d) FROM t", &["1 | 6 | 5 | 7", "2 | 0 | 5 | 7", "2 | 7 | 5 | 7", "3 | 0 | 5 | NULL"]),
+    ("", "SELECT id, sum(v) OVER w, rank() OVER (w ORDER BY v DESC NULLS LAST) FROM t WINDOW w AS (PARTITION BY id) ORDER BY max(v) OVER w DESC, v", &["1 | 5 | 1", "2 | 13 | 1", "2 | 13 | 2", "3 | NULL | 1"]),
+    ("", "SELECT id, sum(v) OVER (ORDER BY d RANGE BETWEEN INTERVAL '1' DAY PRECEDING AND CURRENT ROW) FROM t", &["1 | 11", "2 | 13", "2 | 7", "3 | NULL"]),
+    ("", "SELECT id, v FROM t QUALIFY row_number() OVER (PARTITION BY id ORDER BY v DESC) = 1", &["1 | 5", "2 | 7", "3 | NULL"]),
+    ("", "SELECT id, v FROM t WINDOW w AS (PARTITION BY id ORDER BY v) QUALIFY row_number() OVER w = 2", &["2 | 7"]),
+    ("", "SELECT id, unnest(tags) FROM t", &["1 | 1", "1 | 2", "2 | 3", "3 | 3", "3 | 4"]),
+    ("", "SELECT * FROM unnest([1, 2], ['a', 'b']) AS x (n, s)", &["1 | a", "2 | b"]),
+    ("", "SELECT * FROM generate_series(1, 10, 2)", &["1", "3", "5", "7", "9"]),
+    ("", "SELECT * FROM range(1, 10) AS r (i)", &["1", "2", "3", "4", "5", "6", "7", "8", "9"]),
+    ("DuckDB", "SELECT array_transform(tags, x -> x * 2) FROM t", &["NULL", "[2, 4]", "[6, 8]", "[6]"]),
+    ("", "SELECT CASE WHEN v > 5 THEN 'a' ELSE 'b' END, CASE id WHEN 1 THEN 2 END, coalesce(v, 0), nullif(v, 5) FROM t", &["a | NULL | 6 | 6", "a | NULL | 7 | 7", "b | 2 | 5 | NULL", "b | NULL | 0 | NULL"]),
+    ("", "SELECT CAST(v AS BIGINT) AS a, v::TEXT AS b, TRY_CAST(name AS INT) AS c, CAST(v AS DECIMAL(10, 2)) AS d, CAST(name AS VARCHAR) AS e, CAST(v AS DOUBLE) AS f, CAST(v AS FLOAT) AS g FROM t", &["5 | 5 | NULL | 5.00 | anna | 5.0 | 5.0", "6 | 6 | NULL | 6.00 | a | 6.0 | 6.0", "7 | 7 | NULL | 7.00 | banana | 7.0 | 7.0", "NULL | NULL | NULL | NULL | NULL | NULL | NULL"]),
+    ("", "SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01T10:00:00', INTERVAL '1' DAY, INTERVAL '1 month 2 days', - INTERVAL '1' DAY, - (INTERVAL '1 month 2 days'), INTERVAL '-1 month 2 days'", &["2020-01-01 | 2020-01-01T10:00:00 | 1 days | 1 mons 2 days | -1 days | -1 mons -2 days | -1 mons 2 days"]),
+    ("", "SELECT CAST(d AS TIMESTAMP(3)) AS a, CAST(d AS TIMESTAMP WITHOUT TIME ZONE) AS b, CAST(d AS TIME) FROM t", &["2020-01-01T00:00:00 | 2020-01-01T00:00:00 | 00:00:00", "2020-01-02T10:00:00 | 2020-01-02T10:00:00 | 10:00:00", "2020-01-03T09:00:00 | 2020-01-03T09:00:00 | 09:00:00", "2020-01-04T05:00:00 | 2020-01-04T05:00:00 | 05:00:00"]),
+    ("", "SELECT date_trunc('day', d), date_part('month', d) FROM t", &["2020-01-01T00:00:00 | 1", "2020-01-02T00:00:00 | 1", "2020-01-03T00:00:00 | 1", "2020-01-04T00:00:00 | 1"]),
+    ("", "SELECT trim(' x '), trim(BOTH 'a' FROM name), trim(LEADING 'a' FROM name), trim(TRAILING 'a' FROM name) FROM t", &["x |  |  | ", "x | NULL | NULL | NULL", "x | banan | banana | banan", "x | nn | nna | ann"]),
+    ("BigQuery", "SELECT TRIM(name, 'a') FROM t", &["", "NULL", "banan", "nn"]),
+    ("", "SELECT ceil(1.5), floor(1.5), name || 'x', v % 2, v BETWEEN 5 AND 6, v IN (5, 7), name ~ 'a$', name SIMILAR TO 'a%' FROM t", &["2.0 | 1.0 | NULL | NULL | NULL | NULL | NULL | NULL", "2.0 | 1.0 | annax | 1 | true | true | true | true", "2.0 | 1.0 | ax | 0 | true | false | true | true", "2.0 | 1.0 | bananax | 1 | false | true | true | false"]),
+    ("", "SELECT tags[1], tags[1:2], st['v'], named_struct('a', 1), struct(1 AS a) AS x, {a: 1} AS y, MAP {'a': 1}, make_map('b', 1), [1, 2] FROM t", &["1 | [1, 2] | 1 | {a: 1} | {a: 1} | {a: 1} | {a: 1} | {b: 1} | [1, 2]", "3 | [3, 4] | 9 | {a: 1} | {a: 1} | {a: 1} | {a: 1} | {b: 1} | [1, 2]", "3 | [3] | 2 | {a: 1} | {a: 1} | {a: 1} | {a: 1} | {b: 1} | [1, 2]", "NULL | NULL | NULL | {a: 1} | {a: 1} | {a: 1} | {a: 1} | {b: 1} | [1, 2]"]),
+    ("", "SELECT id = ANY(tags), id = ANY (SELECT id FROM s), v > ALL (SELECT id FROM s) FROM t WHERE tags IS NOT NULL", &["false | false | true", "true | true | NULL", "true | true | true"]),
+    ("", "SELECT v IS DISTINCT FROM id, (v > 1) IS TRUE, (v > 1) IS NOT UNKNOWN FROM t", &["true | false | false", "true | true | true", "true | true | true", "true | true | true"]),
+    ("", "SELECT id, (SELECT max(v) FROM s WHERE s.id = t.id), current_date > DATE '2020-01-01', now() > d FROM t", &["1 | 8 | true | true", "2 | NULL | true | true", "2 | NULL | true | true", "3 | 4 | true | true"]),
+    ("", "SELECT \"default\" FROM dflt", &["3"]),
+    ("", "SELECT default FROM dflt", &["3"]),
+    ("DuckDB", "FROM t SELECT id WHERE v > 5", &["2", "2"]),
+    ("BigQuery", "SELECT * FROM t |> WHERE id < 3 |> EXTEND v + 1 AS x |> AGGREGATE sum(x) AS n GROUP BY id |> ORDER BY n DESC |> LIMIT 1", &["2 | 15"]),
+    ("MySQL", "SELECT /*+ NO_INDEX_MERGE(t) */ id FROM t", &["1", "2", "2", "3"]),
+    ("", "SELECT array_agg(id ORDER BY id)[3], array_element(array_agg(DISTINCT id ORDER BY id), 3) FROM t", &["2 | 3"]),
+    ("", "SELECT any_value(id) FROM t WHERE id = 3", &["3"]),
+    ("", "SELECT 1000 AS _000, 1 _001, 1\"_002\"", &["1000 | 1 | 1"]),
+    ("", "WITH \"a b\" AS (SELECT 1 AS x) SELECT * FROM \"a b\"", &["1"]),
+];
+
+/// Honored too, but not run.
+#[rustfmt::skip]
+const PLANNED: &[(&str, &str)] = &[
     ("", "SELECT * FROM t CROSS JOIN unnest(t.tags) AS x (tag)"),
-    ("", "SELECT * FROM unnest([1, 2], ['a', 'b']) AS x (n, s)"),
-    ("", "SELECT * FROM generate_series(1, 10, 2)"),
-    ("", "SELECT * FROM range(1, 10) AS r (i)"),
-    ("DuckDB", "SELECT array_transform(tags, x -> x * 2) FROM t"),
-    ("", "SELECT CASE WHEN v > 1 THEN 'a' ELSE 'b' END, CASE id WHEN 1 THEN 2 END, coalesce(v, 0), nullif(v, 0) FROM t"),
-    ("", "SELECT CAST(v AS BIGINT) AS a, v::TEXT AS b, TRY_CAST(name AS INT) AS c, CAST(v AS DECIMAL(10, 2)) AS d, CAST(name AS VARCHAR) AS e, CAST(v AS DOUBLE) AS f, CAST(v AS FLOAT) AS g FROM t"),
-    ("", "SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01T00:00:00', INTERVAL '1' DAY, INTERVAL '1 month 2 days', - INTERVAL '1' DAY"),
-    ("", "SELECT CAST(d AS TIMESTAMP(3)) AS a, CAST(d AS TIMESTAMP WITH TIME ZONE) AS b FROM t"),
-    ("", "SELECT date_trunc('day', d), date_part('month', d) FROM t"),
-    ("", "SELECT trim(name), trim(BOTH 'n' FROM name), trim(LEADING 'n' FROM name) FROM t"),
-    ("BigQuery", "SELECT TRIM(name, 'n') FROM t"),
-    ("", "SELECT ceil(1.5), floor(1.5), name || 'x', v % 2, v BETWEEN 1 AND 2, v IN (1, 2), name ~ 'a.*', name SIMILAR TO 'a%' FROM t"),
-    ("", "SELECT tags[1], tags[1:2], st['v'], named_struct('a', 1), struct(1 AS a) AS x, {a: 1} AS y, MAP {'a': 1}, make_map('b', 1), [1, 2] FROM t"),
-    ("", "SELECT v = ANY(tags), v = ANY (SELECT id FROM s), v > ALL (SELECT id FROM s) FROM t"),
-    ("", "SELECT v IS DISTINCT FROM id, (v > 1) IS TRUE, (v > 1) IS NOT UNKNOWN FROM t"),
-    ("", "SELECT (SELECT max(id) FROM s WHERE s.id = t.id), current_date, now() FROM t"),
-    ("", "SELECT \"default\" FROM dflt"),
-    ("", "SELECT default FROM dflt"),
-    ("DuckDB", "FROM t SELECT id WHERE v > 1"),
-    ("BigQuery", "SELECT * FROM t |> WHERE id > 1 |> EXTEND v + 1 AS x |> AGGREGATE sum(x) AS n GROUP BY id |> ORDER BY n DESC |> LIMIT 5"),
     ("", "SELECT id INTO x FROM t"),
     ("", "CREATE TABLE x (a INT PRIMARY KEY, b TEXT NOT NULL DEFAULT 'b', c INT UNIQUE)"),
     ("", "CREATE TABLE x AS SELECT * FROM t"),
@@ -361,24 +456,16 @@ const HONORED: &[(&str, &str)] = &[
 ];
 
 struct Planner {
-    state: SessionState,
+    ctx: SessionContext,
 }
 
 impl Planner {
     async fn new() -> TestResult<Self> {
         let ctx = SessionContext::new();
-        for table in ["t", "s"] {
-            ctx.sql(&format!(
-                "CREATE TABLE {table} (
-                    id INT, v INT, name TEXT, tags INT[], st STRUCT<v INT>, d TIMESTAMP
-                )"
-            ))
-            .await?;
+        for table in TABLES {
+            ctx.sql(&format!("CREATE TABLE {table}")).await?;
         }
-        ctx.sql("CREATE TABLE u (x INT)").await?;
-        ctx.sql("CREATE TABLE dflt (id INT, v INT, \"default\" INT)")
-            .await?;
-        Ok(Self { state: ctx.state() })
+        Ok(Self { ctx })
     }
 
     fn parse(&self, dialect: &str, sql: &str) -> TestResult<Statement> {
@@ -386,16 +473,38 @@ impl Planner {
             "" => Dialect::Generic,
             dialect => dialect.parse()?,
         };
-        Ok(self.state.sql_to_statement(sql, &dialect)?)
+        Ok(self.ctx.state().sql_to_statement(sql, &dialect)?)
     }
 
     fn check(&self, statement: &Statement) -> Result<(), String> {
-        check_statement(&self.state, statement).map_err(|e| e.to_string())
+        check_statement(&self.ctx.state(), statement).map_err(|e| e.to_string())
     }
 
     async fn plan(&self, statement: Statement) -> Result<(), String> {
-        let plan = self.state.statement_to_plan(statement).await;
+        let plan = self.ctx.state().statement_to_plan(statement).await;
         plan.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    async fn rows(&self, statement: Statement) -> TestResult<Vec<String>> {
+        let plan = self.ctx.state().statement_to_plan(statement).await?;
+        let is_ordered = matches!(plan, LogicalPlan::Sort(_) | LogicalPlan::Limit(_));
+        let batches = self.ctx.execute_logical_plan(plan).await?.collect().await?;
+        let options = FormatOptions::new().with_null("NULL");
+        let mut rows = vec![];
+        for batch in &batches {
+            let columns = batch.columns().iter();
+            let columns = columns
+                .map(|column| ArrayFormatter::try_new(column, &options))
+                .collect::<Result<Vec<_>, _>>()?;
+            for row in 0..batch.num_rows() {
+                let cells = columns.iter().map(|column| column.value(row).to_string());
+                rows.push(cells.collect::<Vec<_>>().join(" | "));
+            }
+        }
+        if !is_ordered {
+            rows.sort();
+        }
+        Ok(rows)
     }
 }
 
@@ -436,21 +545,43 @@ async fn leaves_what_the_planner_refuses() -> TestResult {
 async fn passes_valid_statements() -> TestResult {
     let planner = Planner::new().await?;
     let mut wrong = vec![];
-    for (dialect, sql) in HONORED {
-        let statement = match planner.parse(dialect, sql) {
-            Ok(statement) => statement,
-            Err(error) => {
-                wrong.push(format!("{sql}: {error}"));
-                continue;
-            }
-        };
+    for (dialect, sql) in PLANNED {
+        let statement = planner.parse(dialect, sql)?;
         let checked = planner.check(&statement);
         let planned = planner.plan(statement).await;
         if checked.is_err() || planned.is_err() {
             wrong.push(format!("{sql}: {checked:?}, {planned:?}"));
         }
     }
+    for (dialect, sql, expected) in HONORED {
+        let statement = planner.parse(dialect, sql)?;
+        let checked = planner.check(&statement);
+        let rows = planner.rows(statement).await;
+        if checked.is_err() || !matches!(&rows, Ok(rows) if rows == expected) {
+            wrong.push(format!("{sql}: {checked:?}, {rows:?}"));
+        }
+    }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn honors_time_zones_if_the_session_has_one() -> TestResult {
+    let planner = Planner::new().await?;
+    let set = "SET datafusion.execution.time_zone = 'UTC'";
+    planner.ctx.sql(set).await?.collect().await?;
+    let statement = planner.parse("", "SELECT TIMESTAMPTZ '2020-01-01 12:00:00+02'")?;
+    planner.check(&statement)?;
+    assert_eq!(planner.rows(statement).await?, ["2020-01-01T10:00:00Z"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn suggests_array_agg() -> TestResult {
+    let planner = Planner::new().await?;
+    let statement = planner.parse("", "SELECT ARRAY(SELECT id FROM t)")?;
+    let error = planner.check(&statement).unwrap_err();
+    assert!(error.contains("array_agg"), "{error}");
     Ok(())
 }
 

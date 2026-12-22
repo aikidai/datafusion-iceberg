@@ -121,13 +121,20 @@ let plan = create_logical_plan(&ctx.state(), "DELETE FROM sales.orders WHERE id 
 let result = ctx.execute_logical_plan(plan).await?.collect().await?;
 ```
 
-`SessionContext::sql` refuses them, because DataFusion's planner ignores parts of
-statements, such as `TABLESAMPLE` or `FILTER` on a scalar function, and doesn't tell the
-table. `create_logical_plan` plans any statement, but fails if a part would be ignored.
-`check_statement` does only that check, so use it for queries and inserts you plan yourself.
-Among others, it refuses lengths of strings (`VARCHAR(10)`), `NATURAL` outer joins,
-`FOR UPDATE`, optimizer hints, `GROUP BY ... WITH ROLLUP`, and `DEFAULT` as a new value.
-[`tests/sql_check.rs`](crates/datafusion/tests/sql_check.rs) has the full list.
+`SessionContext::sql` refuses them, because DataFusion's planner ignores or misreads parts of
+some statements, such as `TABLESAMPLE` or `FILTER` on a scalar function, and doesn't tell the
+table. `create_logical_plan` plans any statement, but refuses the syntax and the planner bugs
+that we have found to give wrong results. There may be others. `check_statement` does only
+that check, so use it for queries and inserts you plan yourself. Among others, it refuses:
+
+- lengths of strings (`VARCHAR(10)`), and `DEFAULT` as a new value
+- `NATURAL` outer joins, `USING` in `RIGHT` and `FULL` joins, and `*` over a `LEFT JOIN` with
+  `USING`; `*` over an inner join with `USING` or `NATURAL` only passes in the outermost
+  `SELECT` of a query
+- `INTERSECT ALL`, `EXCEPT ALL`, `* REPLACE`, `GROUP BY ... WITH ROLLUP` and `FOR UPDATE`
+- `TIMESTAMP WITH TIME ZONE` if `datafusion.execution.time_zone` isn't set
+
+[`tests/sql_check.rs`](crates/datafusion/tests/sql_check.rs) lists everything it refuses.
 
 `UPDATE` and `DELETE` don't support subqueries, parameters, volatile functions in `WHERE`,
 fields of a struct in `SET`, `LIMIT`, `RETURNING`, `FROM`, `USING` or joins, nor an alias in

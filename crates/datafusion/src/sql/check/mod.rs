@@ -45,10 +45,7 @@ use datafusion::sql::sqlparser::ast::{
 
 use super::ident_normalizer;
 
-/// Fails if DataFusion's planner would ignore a part of `statement`, or misread it.
-/// Also refuses `EXPLAIN ANALYZE` of `MERGE`, `UPDATE` and `DELETE`, which runs them.
-///
-/// What the planner refuses itself passes. `state` has the functions the statement can call.
+/// Refuses `EXPLAIN ANALYZE` of row changes, and what DataFusion is known to plan wrongly.
 pub fn check_statement(state: &SessionState, statement: &Statement) -> Result<()> {
     let checker = Checker {
         state,
@@ -69,6 +66,8 @@ struct Scope<'a> {
     /// The planner forgets `ctes` and `params` inside an array.
     array_depth: usize,
     is_statement: bool,
+    /// The order of the columns can't change the result.
+    allows_moved_columns: bool,
     resolves_windows: bool,
     is_new_value: bool,
 }
@@ -83,6 +82,7 @@ impl Scope<'_> {
     fn nested(self) -> Self {
         Self {
             is_statement: false,
+            allows_moved_columns: false,
             resolves_windows: false,
             is_new_value: false,
             ..self
@@ -103,7 +103,9 @@ impl Scope<'_> {
 fn refuse(parts: &[(&str, bool)]) -> Result<()> {
     match parts.iter().find(|(_, is_present)| *is_present) {
         Some((part, _)) => {
-            not_impl_err!("DataFusion would ignore a part of this statement: {part}")
+            not_impl_err!(
+                "DataFusion would ignore or misread a part of this statement: {part}"
+            )
         }
         None => Ok(()),
     }
