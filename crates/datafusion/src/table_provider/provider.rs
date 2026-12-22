@@ -24,12 +24,17 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{DFSchemaRef, exec_datafusion_err, not_impl_err, plan_err};
+use datafusion::common::{
+    DFSchemaRef, ToDFSchema, exec_datafusion_err, not_impl_err, plan_err,
+};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
-use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
+use datafusion::logical_expr::dml::{
+    InsertOp, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
+};
+use datafusion::logical_expr::utils::conjunction;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -170,6 +175,29 @@ impl IcebergTableProvider {
         }
     }
 
+    /// Plans `action` on the rows for which all `filters` are true.
+    async fn change_rows(
+        &self,
+        state: &dyn Session,
+        filters: Vec<Expr>,
+        action: MergeIntoAction,
+        mode_property: &'static str,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (catalog, table) = self.resolve_for_write().await?;
+        let merge = Merge {
+            source: None,
+            schema: Arc::new(self.schema.as_ref().clone().to_dfschema()?),
+            clauses: vec![MergeIntoClause {
+                kind: MergeIntoClauseKind::Matched,
+                predicate: conjunction(filters),
+                action,
+            }],
+            column_defaults: HashMap::new(),
+            mode_property,
+        };
+        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+    }
+
     /// The catalog to commit to and the table to write, whose schema is this
     /// provider's.
     async fn resolve_for_write(&self) -> Result<(Arc<dyn Catalog>, Table)> {
@@ -231,7 +259,7 @@ impl TableProvider for IcebergTableProvider {
             snapshot_id,
             &self.schema,
             projection,
-            filters,
+            ScanFilters::Rows(filters),
             limit,
         )
         .await
@@ -297,14 +325,43 @@ impl TableProvider for IcebergTableProvider {
         let (catalog, table) = self.resolve_for_write().await?;
         check_reads_current_snapshot(&source, &table)?;
         let merge = Merge {
-            source,
+            source: Some((source, on)),
             schema: merge_schema,
-            on,
             clauses,
             column_defaults: self.column_defaults.clone(),
+            mode_property: "write.merge.mode",
         };
         plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
     }
+
+    async fn delete_from(
+        &self,
+        state: &dyn Session,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let action = MergeIntoAction::Delete;
+        self.change_rows(state, filters, action, "write.delete.mode")
+            .await
+    }
+
+    async fn update(
+        &self,
+        state: &dyn Session,
+        assignments: Vec<(String, Expr)>,
+        filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let action = MergeIntoAction::Update(assignments);
+        self.change_rows(state, filters, action, "write.update.mode")
+            .await
+    }
+}
+
+/// What a scan's filters may leave out. Neither has to leave out everything that doesn't
+/// match.
+pub(crate) enum ScanFilters<'a> {
+    Rows(&'a [Expr]),
+    /// Only files that have no matching row.
+    Files(&'a [Expr]),
 }
 
 /// Scans `table` for the projected columns of `schema`, which may include Iceberg
@@ -315,9 +372,13 @@ pub(crate) async fn scan_table(
     snapshot_id: Option<i64>,
     schema: &SchemaRef,
     projection: Option<&[usize]>,
-    filters: &[Expr],
+    filters: ScanFilters<'_>,
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let (filters, whole_files) = match filters {
+        ScanFilters::Rows(filters) => (filters, false),
+        ScanFilters::Files(filters) => (filters, true),
+    };
     let schema = project_schema(schema, projection)?;
     let tasks = FileScanTaskProviderBuilder::new(
         state.task_ctx(),
@@ -326,6 +387,7 @@ pub(crate) async fn scan_table(
     )
     .with_snapshot_id(snapshot_id)
     .with_filters(filters)
+    .with_whole_files(whole_files)
     .build()
     .await?;
     let source = IcebergDataSource::builder(

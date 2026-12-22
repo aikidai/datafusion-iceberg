@@ -111,6 +111,17 @@ treats `range` as `hash`. Support for the table's sort order is tracked in
 tables, both modes accept the input distribution. Mode names are case-insensitive.
 Unknown modes fail during planning.
 
+## Row changes
+
+`MERGE INTO`, `UPDATE` and `DELETE` rewrite the data files with changed rows. On
+format version 3 tables, set `write.merge.mode`, `write.update.mode` or
+`write.delete.mode` to `merge-on-read` to mark the old rows as deleted and write only
+the new ones. Version 2 tables are always rewritten.
+
+A statement fails with `CommitErrorKind::StaleSnapshot` if another commit changed the
+table since it was planned. Use `from_datafusion_error` to recognize that error, and run
+the statement again. Subqueries in `UPDATE` and `DELETE` aren't supported.
+
 ## Run scans in other processes
 
 With the `proto` feature, `iceberg_datafusion::codec::IcebergPhysicalCodec` is a

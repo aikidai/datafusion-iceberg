@@ -1,0 +1,112 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE default.default.changed_table (id INT NOT NULL, name STRING, score INT)
+
+query I
+INSERT INTO default.default.changed_table VALUES (1, 'Alice', 10), (2, 'Bob', NULL), (3, 'Charlie', 30), (4, NULL, 40)
+----
+4
+
+# All assignments use the old values
+query I
+UPDATE default.default.changed_table SET score = id, id = score WHERE score >= 30
+----
+2
+
+query ITI rowsort
+SELECT * FROM default.default.changed_table
+----
+1 Alice 10
+2 Bob NULL
+30 Charlie 3
+40 NULL 4
+
+# A condition that is null doesn't match
+query I
+DELETE FROM default.default.changed_table WHERE NOT score = 10 AND name <> 'Charlie'
+----
+0
+
+query I
+DELETE FROM default.default.changed_table WHERE score < 4
+----
+1
+
+query I
+UPDATE default.default.changed_table SET name = 'x' WHERE id = 99
+----
+0
+
+query I
+UPDATE default.default.changed_table SET score = score + 1
+----
+3
+
+query ITI rowsort
+SELECT * FROM default.default.changed_table
+----
+1 Alice 11
+2 Bob NULL
+40 NULL 5
+
+query I
+SELECT count(*) FROM default.default.changed_table
+----
+3
+
+statement error UPDATE and DELETE don't support subqueries
+DELETE FROM default.default.changed_table WHERE id = (SELECT max(id) FROM default.default.changed_table)
+
+statement error
+DELETE FROM default.default.changed_table WHERE id IN (SELECT id FROM default.default.changed_table)
+
+statement error
+UPDATE default.default.changed_table SET missing = 1
+
+query I
+DELETE FROM default.default.changed_table
+----
+3
+
+query I
+SELECT count(*) FROM default.default.changed_table
+----
+0
+
+# Partitioned table, with a row moving to another partition
+query I
+INSERT INTO default.default.test_partitioned_table VALUES (1, 'books', 'novel'), (2, 'toys', 'robot'), (3, 'books', 'atlas')
+----
+3
+
+query I
+UPDATE default.default.test_partitioned_table SET category = 'toys' WHERE id = 1
+----
+1
+
+query I
+DELETE FROM default.default.test_partitioned_table WHERE category = 'books'
+----
+1
+
+query ITT rowsort
+SELECT * FROM default.default.test_partitioned_table
+----
+1 toys novel
+2 toys robot

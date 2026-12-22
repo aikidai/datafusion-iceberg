@@ -30,6 +30,7 @@ mod page_index;
 mod physical_codec;
 mod plan_nodes;
 mod projection_pushdown;
+mod row_changes;
 mod scan_metrics;
 mod schema_evolution;
 mod statistics;

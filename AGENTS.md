@@ -19,7 +19,7 @@
 
 # Agent Guidelines for Apache DataFusion Iceberg
 
-Apache DataFusion integration for Apache Iceberg: catalog/table providers and physical operators that let DataFusion read, append to, overwrite and merge into Iceberg tables. The code and its git history were ported from `apache/iceberg-rust`, so older commits and issue links refer to that repo.
+Apache DataFusion integration for Apache Iceberg: catalog/table providers and physical operators that let DataFusion read, append to, overwrite, update, delete from and merge into Iceberg tables. The code and its git history were ported from `apache/iceberg-rust`, so older commits and issue links refer to that repo.
 
 | Directory | Package | Purpose |
 |---|---|---|
@@ -56,7 +56,7 @@ cargo run -p iceberg-playground -- --rc <catalogs.toml>                         
 
 Tests are self-contained (in-memory catalogs, temp dirs, checked-in metadata JSON); no Docker or external services are needed.
 
-Build test tables with `iceberg-datafusion-test-tools` rather than by hand or by committing data files. A `FixtureCatalog` is an in-memory catalog over a temp dir, not tied to any dataset. `fixtures.table(ident, schema).partition_by(..).sort_by(..).create()` creates a table, and each `table.append().file(batch)...commit()` adds one snapshot in which every batch becomes exactly one data file. On a table with a sort order, each file is written in that order and records it. Snapshot ids count up from 1, so snapshots can show them. Data files are written with iceberg-rust's writers, not this crate's insert path, so they carry real column statistics and a writer bug can't hide a reader bug. `create_taxi_table` generates a deterministic, synthetic stand-in for NYC taxi trips: 7 days × 25,000 rows, identity-partitioned on `pickup_date`, sorted by `pickup_at`, one file per day.
+Build test tables with `iceberg-datafusion-test-tools` rather than by hand or by committing data files. A `FixtureCatalog` is an in-memory catalog over a temp dir, not tied to any dataset. `fixtures.table(ident, schema).partition_by(..).sort_by(..).format_version(..).create()` creates a table, and each `table.append().file(batch)...commit()` adds one snapshot in which every batch becomes exactly one data file. On a table with a sort order, each file is written in that order and records it. Snapshot ids count up from 1, so snapshots can show them. Data files are written with iceberg-rust's writers, not this crate's insert path, so they carry real column statistics and a writer bug can't hide a reader bug. `create_taxi_table` generates a deterministic, synthetic stand-in for NYC taxi trips: 7 days × 25,000 rows, identity-partitioned on `pickup_date`, sorted by `pickup_at`, one file per day.
 
 Write integration tests with `IcebergTestHarness` from the test tools, configured in one builder chain:
 
@@ -109,7 +109,10 @@ input
 ```
 
 - **`INSERT OVERWRITE`** replaces the whole table, including partitions the new rows don't touch. With `iceberg.write.overwrite_mode=dynamic` it replaces only the partitions that receive rows, changes nothing if there are none, and refuses a table with data files of another partition spec. `insert_into` reads the setting once and stores it in `IcebergCommitSink`; anything that rebuilds the sink must carry it over, because losing it replaces the whole table. The commit removes data files of the snapshot loaded when the insert was planned, and fails if another snapshot is current by then. If the input also scans the table, planning fails when that scan resolved another snapshot, unless the query selected it. DataFusion plans uncorrelated scalar subqueries outside the input, so their scans aren't checked.
-- **`MERGE INTO`** (`write/merge/`) joins the target, scanned with `_file` and `_pos`, to the source, and picks each row's clause and new values in projections. `IcebergMergeWriteExec` gets each target file's rows in one task, sorted by position. It buffers a file's rows until the first changed one, then rewrites the file, and drops the buffer if nothing changed. `IcebergMergeSink` swaps the rewritten files in one `overwrite` transaction, which fails if another snapshot is current by then. A merge that only inserts uses an anti join and rewrites nothing. V3 tables support only such merges, because rewritten rows would lose their `_row_id`.
+- **`MERGE INTO`** (`write/merge/`) joins the target, scanned with `_file` and `_pos`, to the source, and picks each row's clause and new values in projections. `IcebergMergeWriteExec` gets each target file's rows in one task, sorted by position. It buffers a file's rows until the first changed one, then rewrites the file, and drops the buffer if nothing changed. `IcebergMergeSink` swaps the rewritten files in one `overwrite` transaction, which fails if another snapshot is current by then. A merge that only inserts uses an anti join and rewrites nothing.
+- **`UPDATE` and `DELETE`** are planned as a merge without a source. DataFusion passes only the filters above the table scan, so `validate` refuses subqueries, and columns of a projection that common subexpression elimination adds. When files are rewritten, the condition may only skip whole files (`with_whole_files`): a scan that also drops rows would lose them from the rewritten file.
+- **Merge-on-read.** With `write.merge.mode`, `write.update.mode` or `write.delete.mode` set to `merge-on-read` on a v3 table, the changed rows' positions go to a `DeletionVectorWriter`, and only their new versions are written, in one `row_delta` transaction. If every changed file ends up without rows, an `overwrite` removes the files instead. V2 tables are always rewritten. The scan, the vector writer and the transaction must use the same `Table`, or rows deleted in between can come back.
+- **Row lineage.** Files written for v3 row changes store `_row_id` and `_last_updated_sequence_number`. Changed rows keep the first and get a null for the second, which readers fill in from the commit; inserted rows get nulls for both.
 - **`TaskWriter`** uses `UnpartitionedWriter` for unpartitioned tables. Partitioned tables default to `FanoutWriter`, which accepts unsorted rows and keeps multiple files open. Disabling fanout selects `ClusteredWriter`, which writes one partition at a time.
 - **Partition keys.** Use the same expressions for `KeyPartitioned` and the clustered writer's local ordering. Currently these are the top-level identity source columns, plus `_partition` if any non-void field is nested or has a non-identity transform.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
@@ -127,7 +130,7 @@ Library code returns `datafusion::error::Result`. Convert iceberg errors with `t
 - `engine/datafusion.rs` pre-creates the tables SQL can't express yet:
   - `test_partitioned_table`: identity-partitioned on `category`
   - `test_binary_table`
-  - `test_encrypted_round_trip`: format V3, encrypted with in-memory KMS key `test-master-key`
+  - `test_encrypted_round_trip`: format V3, encrypted with in-memory KMS key `test-master-key`, `DELETE` is merge-on-read
   - `taxi`: the test tools' Taxi table, registered in DataFusion's default catalog as a detached `IcebergTableProvider`, so SQL addresses it as `taxi`. Only schedules whose engine sets `taxi = true` get it, e.g. `df = { type = "datafusion", taxi = true }`, because building it costs about a second per schedule
 
   All other tables are created by `CREATE TABLE` inside the `.slt` files.

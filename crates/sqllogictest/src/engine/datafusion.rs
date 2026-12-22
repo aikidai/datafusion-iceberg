@@ -235,10 +235,13 @@ impl DataFusionEngine {
                     .name("test_encrypted_round_trip".to_string())
                     .schema(schema)
                     .format_version(iceberg::spec::FormatVersion::V3)
-                    .properties([(
-                        TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
-                        TEST_MASTER_KEY_ID.to_string(),
-                    )])
+                    .properties([
+                        (
+                            TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+                            TEST_MASTER_KEY_ID.to_string(),
+                        ),
+                        ("write.delete.mode".to_string(), "merge-on-read".to_string()),
+                    ])
                     .build(),
             )
             .await?;

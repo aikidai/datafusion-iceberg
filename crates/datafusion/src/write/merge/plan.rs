@@ -52,23 +52,35 @@ use iceberg::table::Table;
 
 use super::exec::{IcebergMergeWriteExec, OP_COLUMN, RowChanges, RowOp};
 use super::sink::IcebergMergeSink;
-use crate::table_provider::provider::scan_table;
+use crate::table_provider::provider::{ScanFilters, scan_table};
 
 const TARGET: &str = "__merge_target";
 const SOURCE: &str = "__merge_source";
 const SOURCE_PRESENT: &str = "__present";
 const CLAUSE: &str = "__merge_clause";
+/// DataFusion computes a repeated expression in a projection that it doesn't pass on.
+const SHARED_EXPR_PREFIX: &str = "__common_expr_";
 
-/// The parts of a `MERGE INTO` statement, as DataFusion hands them to
-/// [`TableProvider::merge_into`].
+/// The parts of a `MERGE INTO`, as DataFusion hands them to
+/// [`TableProvider::merge_into`], or an `UPDATE` or `DELETE` as a merge without a source.
 pub(crate) struct Merge {
-    pub source: Arc<dyn ExecutionPlan>,
+    /// The source and the `ON` condition. Without a source, there is one clause, and it
+    /// applies to all target rows.
+    pub source: Option<(Arc<dyn ExecutionPlan>, Expr)>,
     /// The target's columns followed by the source's.
     pub schema: Arc<DFSchema>,
-    pub on: Expr,
     pub clauses: Vec<MergeIntoClause>,
     /// Values for the columns an `INSERT` leaves out, by column name.
     pub column_defaults: HashMap<String, Expr>,
+    /// The table property that selects how rows are changed.
+    pub mode_property: &'static str,
+}
+
+impl Merge {
+    /// The only clause of an `UPDATE` or `DELETE`.
+    fn single_clause(&self) -> Option<&MergeIntoClause> {
+        self.clauses.first().filter(|_| self.source.is_none())
+    }
 }
 
 /// Plans `merge` into the current snapshot of `table`.
@@ -89,6 +101,9 @@ pub(crate) struct Merge {
 /// rewritten file are written again. In merge-on-read mode it keeps only the rows that a
 /// clause can apply to. A merge that only inserts rewrites no files, so it uses an
 /// anti join that reads just the target columns in the `ON` condition.
+///
+/// An `UPDATE` or `DELETE` has no join. Its condition selects the files to read and, in
+/// merge-on-read mode, the rows.
 pub(crate) async fn plan_merge(
     state: &dyn Session,
     table: Table,
@@ -98,7 +113,7 @@ pub(crate) async fn plan_merge(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     validate(&target_schema, &merge)?;
     let changes = if merge.clauses.iter().any(changes_target) {
-        row_changes(&table, "write.merge.mode")?
+        row_changes(&table, merge.mode_property)?
     } else {
         RowChanges::None
     };
@@ -173,7 +188,7 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
     for field in target_schema.fields() {
         let name = field.name().as_str();
         if is_metadata_column_name(name) || [OP_COLUMN, CLAUSE].contains(&name) {
-            return plan_err!("MERGE INTO a table with a column named {name}");
+            return plan_err!("Can't change rows of a table with a column named {name}");
         }
     }
     for clause in &merge.clauses {
@@ -182,7 +197,20 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
             return plan_err!("Invalid MERGE clause: {clause}");
         }
     }
+    for clause in &merge.clauses {
+        let columns: Vec<&String> = match &clause.action {
+            MergeIntoAction::Update(assignments) => {
+                assignments.iter().map(|(column, _)| column).collect()
+            }
+            MergeIntoAction::Insert { columns, .. } => columns.iter().collect(),
+            MergeIntoAction::Delete => vec![],
+        };
+        for column in columns {
+            target_schema.field_with_name(column)?;
+        }
+    }
     let mut has_subquery = false;
+    let mut has_shared_expr = false;
     let exprs = merge.clauses.iter().flat_map(|clause| {
         let values: Vec<&Expr> = match &clause.action {
             MergeIntoAction::Update(assignments) => {
@@ -193,7 +221,8 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
         };
         clause.predicate.iter().chain(values)
     });
-    for expr in exprs.chain([&merge.on]) {
+    let on = merge.source.as_ref().map(|(_, on)| on);
+    for expr in exprs.chain(on) {
         has_subquery |= expr.exists(|expr| {
             Ok(matches!(
                 expr,
@@ -203,10 +232,22 @@ fn validate(target_schema: &ArrowSchema, merge: &Merge) -> Result<()> {
                     | Expr::SetComparison(_)
             ))
         })?;
+        has_shared_expr |= merge.source.is_none()
+            && expr
+                .column_refs()
+                .iter()
+                .any(|column| column.name.starts_with(SHARED_EXPR_PREFIX));
+    }
+    if has_shared_expr {
+        return not_impl_err!(
+            "UPDATE and DELETE don't support an expression that occurs more than once, \
+             unless the optimizer rule common_sub_expression_eliminate is removed"
+        );
     }
     if has_subquery {
         return not_impl_err!(
-            "MERGE INTO doesn't support subqueries in ON or WHEN clauses"
+            "UPDATE and DELETE don't support subqueries, nor do the ON and WHEN clauses \
+             of MERGE"
         );
     }
     Ok(())
@@ -226,52 +267,43 @@ fn logical_plan(
     changes: RowChanges,
 ) -> Result<LogicalPlan> {
     let insert_only = changes == RowChanges::None;
-    let target = LogicalPlanBuilder::scan(
-        TARGET,
-        provider_as_source(Arc::new(MergeTarget::new(table.clone(), target_schema))),
-        None,
-    )?;
-    let source_provider = MergeSource::new(Arc::clone(&merge.source));
-    let source_columns = source_provider.schema();
-    let source = LogicalPlanBuilder::scan(
-        SOURCE,
-        provider_as_source(Arc::new(source_provider)),
-        None,
-    )?
-    .project(
-        source_columns
-            .fields()
-            .iter()
-            .map(|field| source_column(field.name()))
-            .chain([lit(true).alias_qualified(Some(SOURCE), SOURCE_PRESENT)]),
-    )?;
-
     let resolver = Resolver {
         merge_schema: &merge.schema,
         target_schema,
         column_defaults: &merge.column_defaults,
     };
-    let on = resolver.resolve(&merge.on, false)?;
-    let inserts = merge
-        .clauses
-        .iter()
-        .any(|clause| is_not_matched(clause.kind));
-    let joined = if insert_only {
-        source.join_on(target.build()?, JoinType::LeftAnti, [on])?
-    } else {
-        let by_source = MergeIntoClauseKind::NotMatchedBySource;
-        let all_target_rows = changes == RowChanges::CopyOnWrite
-            || merge.clauses.iter().any(|clause| clause.kind == by_source);
-        let join_type = match (all_target_rows, inserts) {
-            (true, true) => JoinType::Full,
-            (true, false) => JoinType::Left,
-            (false, true) => JoinType::Right,
-            (false, false) => JoinType::Inner,
-        };
-        target.join_on(source.build()?, join_type, [on])?
+    let mut target_provider = MergeTarget::new(table.clone(), target_schema);
+    let mut row_filter = None;
+    if let Some(clause) = merge.single_clause() {
+        if changes == RowChanges::MergeOnRead {
+            let filter = clause.predicate.as_ref();
+            row_filter = filter.map(|f| resolver.resolve(f, false)).transpose()?;
+        } else {
+            target_provider.file_filter = clause.predicate.clone().into_iter().collect();
+        }
+    }
+    let target = LogicalPlanBuilder::scan(
+        TARGET,
+        provider_as_source(Arc::new(target_provider)),
+        None,
+    )?;
+    let joined = match &merge.source {
+        Some((source, on)) => {
+            let on = resolver.resolve(on, false)?;
+            join(target, source, on, &merge.clauses, changes)?
+        }
+        None => match row_filter.clone() {
+            Some(filter) => target.filter(filter)?,
+            None => target,
+        },
     };
 
-    let clause = resolver.clause(&merge.clauses, insert_only)?;
+    let clause = match merge.single_clause() {
+        // Evaluated only once, because a volatile condition may differ the next time.
+        Some(_) if row_filter.is_some() => lit(0_i32),
+        Some(_) => resolver.first_clause(&merge.clauses, |_| true)?,
+        None => resolver.clause(&merge.clauses, insert_only)?,
+    };
     let columns: Vec<Expr> = joined
         .schema()
         .columns()
@@ -280,21 +312,40 @@ fn logical_plan(
         .chain([clause.alias(CLAUSE)])
         .collect();
 
+    let every_row = merge.single_clause().is_some_and(|c| c.predicate.is_none());
+    let writes_no_rows = (changes == RowChanges::MergeOnRead || every_row)
+        && merge
+            .clauses
+            .iter()
+            .all(|clause| matches!(clause.action, MergeIntoAction::Delete));
     let output = target_schema
         .fields()
         .iter()
         .enumerate()
         .map(|(index, field)| {
-            Ok(resolver
-                .output(&merge.clauses, index, insert_only)?
-                .alias(field.name()))
+            let value = if writes_no_rows {
+                null(field.data_type())?
+            } else {
+                resolver.output(&merge.clauses, index, insert_only)?
+            };
+            Ok(value.alias(field.name()))
         })
         .collect::<Result<Vec<_>>>()?;
     let lineage = if !insert_only && has_row_lineage(table) {
         let updated_at = target_column(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER);
         let changed = Expr::Column(Column::new_unqualified(CLAUSE)).is_not_null();
+        let row_id = if writes_no_rows {
+            null(&DataType::Int64)?
+        } else {
+            target_column(RESERVED_COL_NAME_ROW_ID)
+        };
+        let updated_at = if writes_no_rows {
+            null(&DataType::Int64)?
+        } else {
+            updated_at
+        };
         vec![
-            target_column(RESERVED_COL_NAME_ROW_ID).alias(RESERVED_COL_NAME_ROW_ID),
+            row_id.alias(RESERVED_COL_NAME_ROW_ID),
             case([(changed, null(&DataType::Int64)?)], updated_at)
                 .alias(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER),
         ]
@@ -339,6 +390,46 @@ fn logical_plan(
         .build()
 }
 
+/// Joins `target` to `source`, keeping the rows that a clause can apply to and those of
+/// rewritten files.
+fn join(
+    target: LogicalPlanBuilder,
+    source: &Arc<dyn ExecutionPlan>,
+    on: Expr,
+    clauses: &[MergeIntoClause],
+    changes: RowChanges,
+) -> Result<LogicalPlanBuilder> {
+    let source_provider = MergeSource::new(Arc::clone(source));
+    let source_columns = source_provider.schema();
+    let source = LogicalPlanBuilder::scan(
+        SOURCE,
+        provider_as_source(Arc::new(source_provider)),
+        None,
+    )?
+    .project(
+        source_columns
+            .fields()
+            .iter()
+            .map(|field| source_column(field.name()))
+            .chain([lit(true).alias_qualified(Some(SOURCE), SOURCE_PRESENT)]),
+    )?;
+    if changes == RowChanges::None {
+        return source.join_on(target.build()?, JoinType::LeftAnti, [on]);
+    }
+    let has = |applies: fn(MergeIntoClauseKind) -> bool| {
+        clauses.iter().any(|clause| applies(clause.kind))
+    };
+    let all_target_rows = changes == RowChanges::CopyOnWrite
+        || has(|kind| kind == MergeIntoClauseKind::NotMatchedBySource);
+    let join_type = match (all_target_rows, has(is_not_matched)) {
+        (true, true) => JoinType::Full,
+        (true, false) => JoinType::Left,
+        (false, true) => JoinType::Right,
+        (false, false) => JoinType::Inner,
+    };
+    target.join_on(source.build()?, join_type, [on])
+}
+
 /// Whether the rows of `table` have IDs, which must follow a row to another data file.
 fn has_row_lineage(table: &Table) -> bool {
     table.metadata().format_version() >= FormatVersion::V3
@@ -372,27 +463,33 @@ impl Resolver<'_> {
             .map(|transformed| transformed.data)
     }
 
-    /// The index of the first clause that applies to a joined row, or null.
+    /// The index of the first clause of a kind in `applies` whose condition holds, or null.
+    fn first_clause(
+        &self,
+        clauses: &[MergeIntoClause],
+        applies: impl Fn(MergeIntoClauseKind) -> bool,
+    ) -> Result<Expr> {
+        let branches = clauses
+            .iter()
+            .enumerate()
+            .filter(|(_, clause)| applies(clause.kind))
+            .map(|(index, clause)| {
+                let predicate = match &clause.predicate {
+                    Some(predicate) => {
+                        self.resolve(predicate, is_not_matched(clause.kind))?
+                    }
+                    None => lit(true),
+                };
+                Ok((predicate, lit(index as i32)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(case(branches, null(&DataType::Int32)?))
+    }
+
+    /// The index of the clause that applies to a joined row, or null.
     fn clause(&self, clauses: &[MergeIntoClause], insert_only: bool) -> Result<Expr> {
         let first = |applies: fn(MergeIntoClauseKind) -> bool| {
-            let branches = clauses
-                .iter()
-                .enumerate()
-                .filter(|(_, clause)| applies(clause.kind))
-                .map(|(index, clause)| {
-                    let predicate = match &clause.predicate {
-                        Some(predicate) => {
-                            self.resolve(predicate, is_not_matched(clause.kind))?
-                        }
-                        None => lit(true),
-                    };
-                    Ok((predicate, lit(index as i32)))
-                })
-                .collect::<Result<Vec<_>>>()?;
-            Ok::<_, datafusion::error::DataFusionError>(case(
-                branches,
-                null(&DataType::Int32)?,
-            ))
+            self.first_clause(clauses, applies)
         };
         let not_matched = first(is_not_matched)?;
         if insert_only {
@@ -498,6 +595,8 @@ fn case(branches: impl IntoIterator<Item = (Expr, Expr)>, otherwise: Expr) -> Ex
 struct MergeTarget {
     table: Table,
     schema: ArrowSchemaRef,
+    /// Files without a row for which these are all true aren't read.
+    file_filter: Vec<Expr>,
 }
 
 impl MergeTarget {
@@ -524,6 +623,7 @@ impl MergeTarget {
         Self {
             table,
             schema: Arc::new(schema),
+            file_filter: vec![],
         }
     }
 }
@@ -562,7 +662,11 @@ impl TableProvider for MergeTarget {
             None,
             &scan_schema,
             projection,
-            filters,
+            if self.file_filter.is_empty() {
+                ScanFilters::Rows(filters)
+            } else {
+                ScanFilters::Files(&self.file_filter)
+            },
             limit,
         )
         .await?;

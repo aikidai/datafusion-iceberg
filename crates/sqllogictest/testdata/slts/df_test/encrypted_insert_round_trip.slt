@@ -29,3 +29,25 @@ SELECT * FROM default.default.test_encrypted_round_trip
 ----
 1 Alice
 2 Bob
+
+# Rewrites the data file
+query I
+UPDATE default.default.test_encrypted_round_trip SET name = 'Alicia' WHERE id = 1
+----
+1
+
+# Writes a deletion vector
+query I
+DELETE FROM default.default.test_encrypted_round_trip WHERE id = 2
+----
+1
+
+query I
+SELECT count(*) FROM default.default.test_encrypted_round_trip
+----
+1
+
+query IT rowsort
+SELECT * FROM default.default.test_encrypted_round_trip
+----
+1 Alicia
