@@ -41,7 +41,9 @@ use crate::read::{
     LazyFileScanTaskProvider,
 };
 use crate::to_datafusion_error;
-use crate::write::{IcebergCommitSink, IcebergWriteExec};
+use crate::write::{
+    IcebergCommitSink, IcebergMergeSink, IcebergMergeWriteExec, IcebergWriteExec,
+};
 
 /// Written into every encoded node. Decoding refuses a node from another version,
 /// whose file scan tasks may have fields this version would silently drop.
@@ -320,11 +322,12 @@ impl PhysicalExtensionCodec for IcebergPhysicalCodec {
 
 /// Names this crate's nodes that [`IcebergPhysicalCodec`] doesn't encode yet.
 fn not_yet_encoded(node: &dyn ExecutionPlan) -> Option<&'static str> {
-    if node.is::<IcebergWriteExec>() {
+    if node.is::<IcebergWriteExec>() || node.is::<IcebergMergeWriteExec>() {
         return Some("An Iceberg write");
     }
     if let Some(exec) = node.downcast_ref::<DataSinkExec>()
-        && (exec.sink() as &dyn Any).is::<IcebergCommitSink>()
+        && let sink = exec.sink() as &dyn Any
+        && (sink.is::<IcebergCommitSink>() || sink.is::<IcebergMergeSink>())
     {
         return Some("An Iceberg commit");
     }

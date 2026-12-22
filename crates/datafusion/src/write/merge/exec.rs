@@ -1,0 +1,487 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+//! Writes the result of a `MERGE INTO`.
+
+use std::fmt::Formatter;
+use std::sync::Arc;
+
+use datafusion::arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, LargeBinaryArray, RecordBatch, StringArray,
+    UInt64Array,
+};
+use datafusion::arrow::compute::{SortOptions, filter_record_batch, partition};
+use datafusion::arrow::datatypes::{
+    DataType, Field, Int8Type, Int64Type, Schema as ArrowSchema,
+    SchemaRef as ArrowSchemaRef,
+};
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{exec_err, internal_err, plan_err};
+use datafusion::error::Result;
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
+use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::{
+    Distribution, EquivalenceProperties, LexRequirement, OrderingRequirements,
+    Partitioning, PhysicalExpr, PhysicalSortRequirement,
+};
+use datafusion::physical_optimizer::sanity_checker::check_input_requirements;
+use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    InputDistributionRequirements, PlanProperties,
+};
+use futures::TryStreamExt;
+use iceberg::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, schema_to_arrow_schema};
+use iceberg::metadata_columns::{RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS};
+use iceberg::table::Table;
+use iceberg::writer::IcebergWriterBuilder;
+
+use crate::to_datafusion_error;
+use crate::write::exec::{DATA_FILES_COL_NAME, encode_data_files, task_writer};
+use crate::write::project::PartitionExpr;
+use crate::write::task_writer::TaskWriter;
+
+/// The column holding each input row's [`RowOp`].
+pub(crate) const OP_COLUMN: &str = "__merge_op";
+pub(crate) const REWRITTEN_FILE_COL_NAME: &str = "rewritten_file";
+pub(crate) const AFFECTED_ROWS_COL_NAME: &str = "affected_rows";
+
+/// What a merge does with a row. The input is sorted by descending value, so a target
+/// row's change comes before the copies of it that its other matches produce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i8)]
+pub(crate) enum RowOp {
+    /// A target row that no clause applies to.
+    Keep = 0,
+    Insert = 1,
+    Update = 2,
+    Delete = 3,
+}
+
+impl RowOp {
+    fn try_from_i8(value: i8) -> Result<Self> {
+        Ok(match value {
+            0 => Self::Keep,
+            1 => Self::Insert,
+            2 => Self::Update,
+            3 => Self::Delete,
+            _ => return internal_err!("Unknown merge operation {value}"),
+        })
+    }
+}
+
+/// Writes the rows a `MERGE INTO` inserts, and rewrites the data files in which it
+/// changes rows.
+///
+/// The input has the table's columns holding the merged values, then `_file` and
+/// `_pos`, which identify the target row and are null for inserted rows, then [`OP_COLUMN`].
+/// Every row of a target file must reach one task, sorted by `_file`, `_pos` and
+/// descending operation. DataFusion's physical optimizer enforces this, and
+/// execution fails without it.
+///
+/// Each task buffers a file's rows until the first changed one, and drops them if there
+/// is none. The buffer is accounted for in the session's memory pool and holds at most
+/// one file. Partitioned tables always use the fanout writer, because a merge can move
+/// rows to other partitions.
+///
+/// The output is for [`IcebergMergeSink`](super::IcebergMergeSink): one row with the
+/// Avro-encoded new data files and the number of changed rows, then one row for each
+/// rewritten file.
+#[derive(Debug, Clone)]
+pub struct IcebergMergeWriteExec {
+    table: Table,
+    input: Arc<dyn ExecutionPlan>,
+    rewrites: bool,
+    table_schema: ArrowSchemaRef,
+    plan_properties: Arc<PlanProperties>,
+}
+
+impl IcebergMergeWriteExec {
+    /// `rewrites` is false for a merge that only inserts rows, whose input needs no
+    /// distribution or ordering.
+    pub(crate) fn try_new(
+        table: Table,
+        input: Arc<dyn ExecutionPlan>,
+        rewrites: bool,
+    ) -> Result<Self> {
+        let table_schema = schema_to_arrow_schema(table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        let input_schema = input.schema();
+        let expected = table_schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()))
+            .chain([
+                (RESERVED_COL_NAME_FILE, &DataType::Utf8),
+                (RESERVED_COL_NAME_POS, &DataType::Int64),
+                (OP_COLUMN, &DataType::Int8),
+            ]);
+        let actual = input_schema
+            .fields()
+            .iter()
+            .map(|field| (field.name().as_str(), field.data_type()));
+        if !actual.eq(expected) {
+            return plan_err!(
+                "The merge input doesn't match table {}: {input_schema}",
+                table.identifier()
+            );
+        }
+        let plan_properties = Arc::new(PlanProperties::new(
+            EquivalenceProperties::new(Self::make_result_schema()),
+            Partitioning::UnknownPartitioning(
+                input.output_partitioning().partition_count(),
+            ),
+            EmissionType::Final,
+            Boundedness::Bounded,
+        ));
+        Ok(Self {
+            table,
+            input,
+            rewrites,
+            table_schema: Arc::new(table_schema),
+            plan_properties,
+        })
+    }
+
+    /// The table this node writes to, as loaded when the node was planned.
+    pub fn table(&self) -> &Table {
+        &self.table
+    }
+
+    pub(crate) fn make_result_schema() -> ArrowSchemaRef {
+        Arc::new(ArrowSchema::new(vec![
+            Field::new(DATA_FILES_COL_NAME, DataType::LargeBinary, true),
+            Field::new(REWRITTEN_FILE_COL_NAME, DataType::Utf8, true),
+            Field::new(AFFECTED_ROWS_COL_NAME, DataType::UInt64, false),
+        ]))
+    }
+
+    /// The `_file`, `_pos` and operation columns.
+    fn key_columns(&self) -> [Arc<dyn PhysicalExpr>; 3] {
+        let first = self.table_schema.fields().len();
+        [
+            Arc::new(Column::new(RESERVED_COL_NAME_FILE, first)),
+            Arc::new(Column::new(RESERVED_COL_NAME_POS, first + 1)),
+            Arc::new(Column::new(OP_COLUMN, first + 2)),
+        ]
+    }
+}
+
+impl DisplayAs for IcebergMergeWriteExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "IcebergMergeWriteExec: table={}, rewrites={}",
+            self.table.identifier(),
+            self.rewrites
+        )
+    }
+}
+
+impl ExecutionPlan for IcebergMergeWriteExec {
+    fn name(&self) -> &str {
+        "IcebergMergeWriteExec"
+    }
+
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        let [file, ..] = self.key_columns();
+        InputDistributionRequirements::new(vec![if self.rewrites {
+            Distribution::KeyPartitioned(vec![file])
+        } else {
+            Distribution::UnspecifiedDistribution
+        }])
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![self.rewrites]
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        if !self.rewrites {
+            return vec![None];
+        }
+        let [file, pos, op] = self.key_columns();
+        let sort = |expr, descending| {
+            let nulls_first = true;
+            PhysicalSortRequirement::new(
+                expr,
+                Some(SortOptions {
+                    descending,
+                    nulls_first,
+                }),
+            )
+        };
+        vec![
+            LexRequirement::new([sort(file, false), sort(pos, false), sort(op, true)])
+                .map(Into::into),
+        ]
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.plan_properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+    ) -> Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let [input] = children.as_slice() else {
+            return internal_err!(
+                "IcebergMergeWriteExec expects exactly one child, but provided {}",
+                children.len()
+            );
+        };
+        Ok(Arc::new(Self::try_new(
+            self.table.clone(),
+            Arc::clone(input),
+            self.rewrites,
+        )?))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        // A file's rows in several tasks would be lost, so don't rely on the optimizer.
+        let this: Arc<dyn ExecutionPlan> = Arc::new(self.clone());
+        check_input_requirements(&this)?;
+        let mut input = self.input.execute(partition, Arc::clone(&context))?;
+        let mut task = MergeTask::new(
+            RowWriter::try_new(
+                task_writer(&self.table, true)?,
+                &self.table,
+                Arc::clone(&self.table_schema),
+            )?,
+            MemoryConsumer::new(format!("IcebergMergeWriteExec[{partition}]"))
+                .register(context.memory_pool()),
+        );
+        let table = self.table.clone();
+        let stream = futures::stream::once(async move {
+            while let Some(batch) = input.try_next().await? {
+                task.process(&batch).await?;
+            }
+            task.finish(&table).await
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(
+            Self::make_result_schema(),
+            stream,
+        )))
+    }
+}
+
+/// Writes merged rows after checking them against the table's schema.
+struct RowWriter<B: IcebergWriterBuilder> {
+    writer: TaskWriter<B>,
+    table_schema: ArrowSchemaRef,
+    partition: Option<(PartitionExpr, ArrowSchemaRef)>,
+}
+
+impl<B: IcebergWriterBuilder> RowWriter<B> {
+    fn try_new(
+        writer: TaskWriter<B>,
+        table: &Table,
+        table_schema: ArrowSchemaRef,
+    ) -> Result<Self> {
+        let metadata = table.metadata();
+        let spec = metadata.default_partition_spec();
+        let partition = if spec.is_unpartitioned() {
+            None
+        } else {
+            let expr =
+                PartitionExpr::try_new(spec.clone(), metadata.current_schema().clone())?;
+            let field = Arc::new(Field::new(
+                PROJECTED_PARTITION_VALUE_COLUMN,
+                expr.data_type(&table_schema)?,
+                false,
+            ));
+            let fields = table_schema.fields().iter().cloned().chain([field]);
+            let schema = ArrowSchema::new(fields.collect::<Vec<_>>());
+            Some((expr, Arc::new(schema)))
+        };
+        Ok(Self {
+            writer,
+            table_schema,
+            partition,
+        })
+    }
+
+    async fn write(&mut self, rows: &RecordBatch) -> Result<()> {
+        if rows.num_rows() == 0 {
+            return Ok(());
+        }
+        // Fails on a null in a required column.
+        let mut rows = RecordBatch::try_new(
+            Arc::clone(&self.table_schema),
+            rows.columns().to_vec(),
+        )?;
+        if let Some((expr, schema)) = &self.partition {
+            let values = expr.evaluate(&rows)?.into_array(rows.num_rows())?;
+            let mut columns = rows.columns().to_vec();
+            columns.push(values);
+            rows = RecordBatch::try_new(Arc::clone(schema), columns)?;
+        }
+        self.writer.write(rows).await
+    }
+}
+
+/// The target file whose rows a task is reading.
+struct TargetFile {
+    path: String,
+    last_pos: Option<i64>,
+    changed: bool,
+    /// The rows before the first change.
+    unwritten: Vec<RecordBatch>,
+}
+
+struct MergeTask<B: IcebergWriterBuilder> {
+    writer: RowWriter<B>,
+    buffer_memory: MemoryReservation,
+    file: Option<TargetFile>,
+    rewritten: Vec<String>,
+    affected_rows: u64,
+}
+
+impl<B: IcebergWriterBuilder> MergeTask<B> {
+    fn new(writer: RowWriter<B>, buffer_memory: MemoryReservation) -> Self {
+        Self {
+            writer,
+            buffer_memory,
+            file: None,
+            rewritten: vec![],
+            affected_rows: 0,
+        }
+    }
+
+    async fn process(&mut self, batch: &RecordBatch) -> Result<()> {
+        let columns = self.writer.table_schema.fields().len();
+        let rows = batch.project(&(0..columns).collect::<Vec<_>>())?;
+        let files = batch.column(columns).as_string::<i32>();
+        let positions = batch.column(columns + 1).as_primitive::<Int64Type>();
+        let ops = batch.column(columns + 2).as_primitive::<Int8Type>();
+
+        for range in partition(&[Arc::clone(batch.column(columns))])?.ranges() {
+            let rows = rows.slice(range.start, range.len());
+            if files.is_null(range.start) {
+                self.affected_rows += rows.num_rows() as u64;
+                self.writer.write(&rows).await?;
+                continue;
+            }
+
+            let path = files.value(range.start);
+            let mut file = match self.file.take() {
+                Some(file) if file.path == path => file,
+                previous => {
+                    self.finish_file(previous);
+                    TargetFile {
+                        path: path.to_string(),
+                        last_pos: None,
+                        changed: false,
+                        unwritten: vec![],
+                    }
+                }
+            };
+            let mut keep = Vec::with_capacity(range.len());
+            for row in range {
+                let op = RowOp::try_from_i8(ops.value(row))?;
+                let changes = matches!(op, RowOp::Update | RowOp::Delete);
+                let pos = positions.value(row);
+                if file.last_pos.replace(pos) == Some(pos) {
+                    if changes {
+                        return exec_err!(
+                            "MERGE INTO would update or delete the same target row more \
+                             than once, because several source rows match it. Row {pos} \
+                             of {path}"
+                        );
+                    }
+                    keep.push(false);
+                    continue;
+                }
+                file.changed |= changes;
+                self.affected_rows += u64::from(changes);
+                keep.push(op != RowOp::Delete);
+            }
+            let rows = filter_record_batch(&rows, &BooleanArray::from(keep))?;
+            if file.changed {
+                for rows in file.unwritten.drain(..) {
+                    self.writer.write(&rows).await?;
+                }
+                self.buffer_memory.free();
+                self.writer.write(&rows).await?;
+            } else {
+                self.buffer_memory.try_grow(rows.get_array_memory_size())?;
+                file.unwritten.push(rows);
+            }
+            self.file = Some(file);
+        }
+        Ok(())
+    }
+
+    fn finish_file(&mut self, file: Option<TargetFile>) {
+        self.buffer_memory.free();
+        if let Some(file) = file
+            && file.changed
+        {
+            self.rewritten.push(file.path);
+        }
+    }
+
+    async fn finish(mut self, table: &Table) -> Result<RecordBatch> {
+        let last = self.file.take();
+        self.finish_file(last);
+        let data_files = self.writer.writer.close().await?;
+        let payload = if data_files.is_empty() {
+            None
+        } else {
+            let metadata = table.metadata();
+            Some(encode_data_files(
+                data_files,
+                metadata.default_partition_type(),
+                metadata.format_version(),
+            )?)
+        };
+
+        let rows = 1 + self.rewritten.len();
+        let mut payloads = vec![None; rows];
+        payloads[0] = payload.as_deref();
+        let mut affected = vec![0; rows];
+        affected[0] = self.affected_rows;
+        let rewritten = [None]
+            .into_iter()
+            .chain(self.rewritten.iter().map(|path| Some(path.as_str())));
+        Ok(RecordBatch::try_new(
+            IcebergMergeWriteExec::make_result_schema(),
+            vec![
+                Arc::new(LargeBinaryArray::from(payloads)) as ArrayRef,
+                Arc::new(StringArray::from_iter(rewritten)),
+                Arc::new(UInt64Array::from(affected)),
+            ],
+        )?)
+    }
+}

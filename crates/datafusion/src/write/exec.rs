@@ -49,6 +49,7 @@ use iceberg::spec::{
     write_data_files_to_avro,
 };
 use iceberg::table::Table;
+use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::ParquetWriterBuilder;
 use iceberg::writer::file_writer::location_generator::{
@@ -224,9 +225,7 @@ impl IcebergWriteExec {
             return Ok(RecordBatch::new_empty(Self::make_result_schema()));
         }
 
-        let mut buffer = Vec::new();
-        write_data_files_to_avro(&mut buffer, data_files, partition_type, format_version)
-            .map_err(to_datafusion_error)?;
+        let buffer = encode_data_files(data_files, partition_type, format_version)?;
         let files_array = Arc::new(LargeBinaryArray::new(
             OffsetBuffer::from_lengths([buffer.len()]),
             Buffer::from_vec(buffer),
@@ -357,70 +356,15 @@ impl ExecutionPlan for IcebergWriteExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
-        let partition_type = self.table.metadata().default_partition_type().clone();
-        let format_version = self.table.metadata().format_version();
-
-        // Get typed table properties
-        let table_props = self.table.metadata().table_properties();
-
-        // Check data file format
-        let write_format_default = table_props
-            .write_format_default()
-            .map_err(to_datafusion_error)?;
-        let file_format = DataFileFormat::from_str(&write_format_default)
-            .map_err(to_datafusion_error)?;
-        if file_format != DataFileFormat::Parquet {
-            return not_impl_err!(
-                "File format {file_format} is not supported for insert_into yet!"
-            );
-        }
-
-        // Build the writer from the already-parsed table properties so it honors
-        // `write.parquet.*` settings (e.g. CDC). Arrow batches flowing through
-        // DataFusion carry no field-id metadata, so match fields by name.
-        let mut parquet_file_writer_builder =
-            ParquetWriterBuilder::from_table_properties(
-                &table_props,
-                self.table.metadata().current_schema().clone(),
-            )
-            .map_err(to_datafusion_error)?
-            .with_match_mode(FieldMatchMode::Name);
-        if let Some(encryption_manager) = self.table.encryption_manager() {
-            parquet_file_writer_builder = parquet_file_writer_builder
-                .with_encryption_manager(encryption_manager.clone());
-        }
-        let target_file_size = table_props
-            .write_target_file_size_bytes()
-            .map_err(to_datafusion_error)?;
-
-        let file_io = self.table.file_io().clone();
-        // todo location_gen and file_name_gen should be configurable
-        let location_generator = DefaultLocationGenerator::new(self.table.metadata())
-            .map_err(to_datafusion_error)?;
-        // todo filename prefix/suffix should be configurable
-        let file_name_generator =
-            DefaultFileNameGenerator::new(Uuid::now_v7().to_string(), None, file_format);
-        let rolling_writer_builder = RollingFileWriterBuilder::new(
-            parquet_file_writer_builder,
-            target_file_size,
-            file_io,
-            location_generator,
-            file_name_generator,
-        );
-        let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
-
-        // Create TaskWriter
-        let fanout_enabled = table_props
+        let fanout_enabled = self
+            .table
+            .metadata()
+            .table_properties()
             .write_datafusion_fanout_enabled()
             .map_err(to_datafusion_error)?;
-        let schema = self.table.metadata().current_schema().clone();
-        let partition_spec = self.table.metadata().default_partition_spec().clone();
-        let task_writer = TaskWriter::try_new(
-            data_file_writer_builder,
-            fanout_enabled,
-            schema.clone(),
-            partition_spec,
-        )?;
+        let task_writer = task_writer(&self.table, fanout_enabled)?;
+        let partition_type = self.table.metadata().default_partition_type().clone();
+        let format_version = self.table.metadata().format_version();
 
         // Get input data
         let data = execute_input_stream(
@@ -451,6 +395,82 @@ impl ExecutionPlan for IcebergWriteExec {
             stream,
         )))
     }
+}
+
+/// Encodes the data files written by one task as an Avro container.
+pub(crate) fn encode_data_files(
+    data_files: Vec<DataFile>,
+    partition_type: &StructType,
+    format_version: FormatVersion,
+) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    write_data_files_to_avro(&mut buffer, data_files, partition_type, format_version)
+        .map_err(to_datafusion_error)?;
+    Ok(buffer)
+}
+
+/// Builds the data file writer of one task from the properties of `table`.
+pub(crate) fn task_writer(
+    table: &Table,
+    fanout_enabled: bool,
+) -> Result<TaskWriter<impl IcebergWriterBuilder + use<>>> {
+    // Get typed table properties
+    let table_props = table.metadata().table_properties();
+
+    // Check data file format
+    let write_format_default = table_props
+        .write_format_default()
+        .map_err(to_datafusion_error)?;
+    let file_format =
+        DataFileFormat::from_str(&write_format_default).map_err(to_datafusion_error)?;
+    if file_format != DataFileFormat::Parquet {
+        return not_impl_err!(
+            "File format {file_format} is not supported for insert_into yet!"
+        );
+    }
+
+    // Build the writer from the already-parsed table properties so it honors
+    // `write.parquet.*` settings (e.g. CDC). Arrow batches flowing through
+    // DataFusion carry no field-id metadata, so match fields by name.
+    let mut parquet_file_writer_builder = ParquetWriterBuilder::from_table_properties(
+        &table_props,
+        table.metadata().current_schema().clone(),
+    )
+    .map_err(to_datafusion_error)?
+    .with_match_mode(FieldMatchMode::Name);
+    if let Some(encryption_manager) = table.encryption_manager() {
+        parquet_file_writer_builder = parquet_file_writer_builder
+            .with_encryption_manager(encryption_manager.clone());
+    }
+    let target_file_size = table_props
+        .write_target_file_size_bytes()
+        .map_err(to_datafusion_error)?;
+
+    let file_io = table.file_io().clone();
+    // todo location_gen and file_name_gen should be configurable
+    let location_generator =
+        DefaultLocationGenerator::new(table.metadata()).map_err(to_datafusion_error)?;
+    // todo filename prefix/suffix should be configurable
+    let file_name_generator =
+        DefaultFileNameGenerator::new(Uuid::now_v7().to_string(), None, file_format);
+    let rolling_writer_builder = RollingFileWriterBuilder::new(
+        parquet_file_writer_builder,
+        target_file_size,
+        file_io,
+        location_generator,
+        file_name_generator,
+    );
+    let data_file_writer_builder = DataFileWriterBuilder::new(rolling_writer_builder);
+
+    // Create TaskWriter
+    let schema = table.metadata().current_schema().clone();
+    let partition_spec = table.metadata().default_partition_spec().clone();
+    TaskWriter::try_new(
+        data_file_writer_builder,
+        fanout_enabled,
+        schema.clone(),
+        partition_spec,
+    )
 }
 
 #[cfg(test)]

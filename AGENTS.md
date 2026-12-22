@@ -19,7 +19,7 @@
 
 # Agent Guidelines for Apache DataFusion Iceberg
 
-Apache DataFusion integration for Apache Iceberg: catalog/table providers and physical operators that let DataFusion read, append to and overwrite Iceberg tables. The code and its git history were ported from `apache/iceberg-rust`, so older commits and issue links refer to that repo.
+Apache DataFusion integration for Apache Iceberg: catalog/table providers and physical operators that let DataFusion read, append to, overwrite and merge into Iceberg tables. The code and its git history were ported from `apache/iceberg-rust`, so older commits and issue links refer to that repo.
 
 | Directory | Package | Purpose |
 |---|---|---|
@@ -109,6 +109,7 @@ input
 ```
 
 - **`INSERT OVERWRITE`** replaces the whole table, including partitions the new rows don't touch. The commit removes the data files of the snapshot loaded when the insert was planned, and fails if another snapshot is current by then. If the input also scans the table, planning fails when that scan resolved another snapshot, unless the query selected it. DataFusion plans uncorrelated scalar subqueries outside the input, so their scans aren't checked.
+- **`MERGE INTO`** (`write/merge/`) joins the target, scanned with `_file` and `_pos`, to the source, and picks each row's clause and new values in projections. `IcebergMergeWriteExec` gets each target file's rows in one task, sorted by position. It buffers a file's rows until the first changed one, then rewrites the file, and drops the buffer if nothing changed. `IcebergMergeSink` swaps the rewritten files in one `overwrite` transaction, which fails if another snapshot is current by then. A merge that only inserts uses an anti join and rewrites nothing. V3 tables support only such merges, because rewritten rows would lose their `_row_id`.
 - **`TaskWriter`** uses `UnpartitionedWriter` for unpartitioned tables. Partitioned tables default to `FanoutWriter`, which accepts unsorted rows and keeps multiple files open. Disabling fanout selects `ClusteredWriter`, which writes one partition at a time.
 - **Partition keys.** Use the same expressions for `KeyPartitioned` and the clustered writer's local ordering. Currently these are the top-level identity source columns, plus `_partition` if any non-void field is nested or has a non-identity transform.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.

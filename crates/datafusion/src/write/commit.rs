@@ -138,12 +138,6 @@ impl DataSink for IcebergCommitSink {
         mut data: SendableRecordBatchStream,
         _context: &Arc<TaskContext>,
     ) -> Result<u64> {
-        let metadata = self.table.metadata();
-        let spec_id = metadata.default_partition_spec_id();
-        let partition_type = metadata.default_partition_type();
-        let current_schema = metadata.current_schema();
-        let format_version = metadata.format_version();
-
         let mut data_files: Vec<DataFile> = Vec::new();
         let mut total_record_count: u64 = 0;
         while let Some(batch) = data.next().await {
@@ -163,24 +157,12 @@ impl DataSink for IcebergCommitSink {
                 })?;
             // Each value is a separate Avro container with one or more data files.
             for payload in payloads {
-                let mut payload = payload.ok_or_else(|| {
+                let payload = payload.ok_or_else(|| {
                     exec_datafusion_err!(
                         "IcebergCommitSink received a null data file payload"
                     )
                 })?;
-                if payload.is_empty() {
-                    return exec_err!(
-                        "IcebergCommitSink received an empty data file payload"
-                    );
-                }
-                let files = read_data_files_from_avro(
-                    &mut payload,
-                    current_schema,
-                    spec_id,
-                    partition_type,
-                    format_version,
-                )
-                .map_err(to_datafusion_error)?;
+                let files = decode_data_files(&self.table, payload)?;
                 total_record_count += files.iter().map(|f| f.record_count()).sum::<u64>();
                 data_files.extend(files);
             }
@@ -215,8 +197,27 @@ impl DataSink for IcebergCommitSink {
     }
 }
 
+/// Decodes an Avro container of data files that a write task of `table` output.
+pub(crate) fn decode_data_files(
+    table: &Table,
+    mut payload: &[u8],
+) -> Result<Vec<DataFile>> {
+    if payload.is_empty() {
+        return exec_err!("IcebergCommitSink received an empty data file payload");
+    }
+    let metadata = table.metadata();
+    read_data_files_from_avro(
+        &mut payload,
+        metadata.current_schema(),
+        metadata.default_partition_spec_id(),
+        metadata.default_partition_type(),
+        metadata.format_version(),
+    )
+    .map_err(to_datafusion_error)
+}
+
 /// The data files in the current snapshot of `table`.
-async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
+pub(crate) async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(vec![]);
     };

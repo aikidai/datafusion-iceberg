@@ -23,12 +23,12 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
+use datafusion::common::{DFSchemaRef, exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
-use datafusion::logical_expr::dml::InsertOp;
+use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
@@ -43,6 +43,7 @@ use crate::read::{
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
+use crate::write::merge::plan::{Merge, plan_merge};
 use crate::write::project::project_with_partition;
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
@@ -163,26 +164,16 @@ impl TableProvider for IcebergTableProvider {
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let (table, snapshot_id) = self.resolve().await?;
-        let schema = project_schema(&self.schema, projection)?;
-        let tasks = FileScanTaskProviderBuilder::new(
-            state.task_ctx(),
-            table.clone(),
-            Arc::clone(&schema),
+        scan_table(
+            state,
+            table,
+            snapshot_id,
+            &self.schema,
+            projection,
+            filters,
+            limit,
         )
-        .with_snapshot_id(snapshot_id)
-        .with_filters(filters)
-        .build()
-        .await?;
-        let source = IcebergDataSource::builder(
-            state.config(),
-            schema,
-            table.file_io().clone(),
-            table.reader_builder(),
-            tasks,
-        )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .await
     }
 
     fn supports_filters_pushdown(
@@ -237,6 +228,73 @@ impl TableProvider for IcebergTableProvider {
             None,
         )))
     }
+
+    async fn merge_into(
+        &self,
+        state: &dyn Session,
+        source: Arc<dyn ExecutionPlan>,
+        merge_schema: DFSchemaRef,
+        on: Expr,
+        clauses: Vec<MergeIntoClause>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let IcebergTableSource::Catalog { catalog, ident } = &self.source else {
+            return not_impl_err!(
+                "Write operations are not supported on a detached Iceberg table"
+            );
+        };
+        let table = catalog
+            .load_table(ident)
+            .await
+            .map_err(to_datafusion_error)?;
+        check_reads_current_snapshot(&source, &table)?;
+        let merge = Merge {
+            source,
+            schema: merge_schema,
+            on,
+            clauses,
+        };
+        plan_merge(
+            state,
+            table,
+            Arc::clone(catalog),
+            Arc::clone(&self.schema),
+            merge,
+        )
+        .await
+    }
+}
+
+/// Scans `table` for the projected columns of `schema`, which may include Iceberg
+/// metadata columns.
+pub(crate) async fn scan_table(
+    state: &dyn Session,
+    table: Table,
+    snapshot_id: Option<i64>,
+    schema: &SchemaRef,
+    projection: Option<&[usize]>,
+    filters: &[Expr],
+    limit: Option<usize>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = project_schema(schema, projection)?;
+    let tasks = FileScanTaskProviderBuilder::new(
+        state.task_ctx(),
+        table.clone(),
+        Arc::clone(&schema),
+    )
+    .with_snapshot_id(snapshot_id)
+    .with_filters(filters)
+    .build()
+    .await?;
+    let source = IcebergDataSource::builder(
+        state.config(),
+        schema,
+        table.file_io().clone(),
+        table.reader_builder(),
+        tasks,
+    )
+    .with_fetch(limit)
+    .build()?;
+    Ok(DataSourceExec::from_data_source(source))
 }
 
 /// Checks that `input` reads `table` only in its current snapshot, or in one the
