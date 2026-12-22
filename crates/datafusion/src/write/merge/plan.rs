@@ -42,7 +42,6 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::projection::ProjectionExec;
 use iceberg::Catalog;
-use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::metadata_columns::{
     RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_POS, is_metadata_column_name,
 };
@@ -52,7 +51,6 @@ use iceberg::table::Table;
 use super::exec::{IcebergMergeWriteExec, OP_COLUMN, RowOp};
 use super::sink::IcebergMergeSink;
 use crate::table_provider::provider::scan_table;
-use crate::to_datafusion_error;
 
 const TARGET: &str = "__merge_target";
 const SOURCE: &str = "__merge_source";

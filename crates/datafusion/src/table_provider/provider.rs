@@ -58,10 +58,6 @@ pub struct IcebergTableProvider {
 
 /// The information needed to reopen a live table or reproduce a detached scan.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per provider; boxing `table` would change the public type"
-)]
 pub enum IcebergTableSource {
     /// Each scan or insert loads this identifier through the catalog.
     Catalog {
