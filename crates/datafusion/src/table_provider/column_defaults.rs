@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use datafusion::arrow::datatypes::{Decimal128Type, DecimalType};
 use datafusion::common::{ScalarValue, not_impl_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::{Expr, lit};
@@ -51,6 +52,12 @@ fn scalar(ty: &PrimitiveType, value: &PrimitiveLiteral) -> Result<ScalarValue> {
     // The cast turns integers into dates, times and timestamps, and bytes into a UUID.
     let stored = match (ty, value) {
         (PrimitiveType::Decimal { precision, scale }, PrimitiveLiteral::Int128(v)) => {
+            // Parquet would cut off the digits of a larger value.
+            Decimal128Type::validate_decimal_precision(
+                *v,
+                *precision as u8,
+                *scale as i8,
+            )?;
             ScalarValue::Decimal128(Some(*v), *precision as u8, *scale as i8)
         }
         (_, PrimitiveLiteral::Boolean(v)) => ScalarValue::Boolean(Some(*v)),

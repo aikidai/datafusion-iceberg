@@ -97,12 +97,44 @@ pub(crate) async fn plan_merge(
     let insert_only = !merge.clauses.iter().any(changes_target);
     let logical = logical_plan(&table, &target_schema, &merge, insert_only)?;
     let input = state.create_physical_plan(&logical).await?;
+    let input = restore_time_zones(input, &target_schema)?;
     let write = IcebergMergeWriteExec::try_new(table.clone(), input, !insert_only)?;
     Ok(Arc::new(DataSinkExec::new(
         Arc::new(CoalescePartitionsExec::new(Arc::new(write))),
         Arc::new(IcebergMergeSink::new(table, catalog)),
         None,
     )))
+}
+
+/// DataFusion compares timestamp literals without their time zone, so it can merge the
+/// equal or null values of two columns into one expression with either column's type.
+fn restore_time_zones(
+    input: Arc<dyn ExecutionPlan>,
+    target_schema: &ArrowSchema,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let schema = input.schema();
+    let mut changed = false;
+    let exprs = schema.fields().iter().enumerate().map(|(index, field)| {
+        let column: Arc<dyn PhysicalExpr> =
+            Arc::new(PhysicalColumn::new(field.name(), index));
+        let target = target_schema.fields().get(index).map(|f| f.data_type());
+        let expr = match (field.data_type(), target) {
+            (
+                DataType::Timestamp(from, zone),
+                Some(target @ DataType::Timestamp(to, want)),
+            ) if from == to && zone != want => {
+                changed = true;
+                cast(column, &schema, target.clone())?
+            }
+            _ => column,
+        };
+        Ok((expr, field.name().clone()))
+    });
+    let exprs = exprs.collect::<Result<Vec<_>>>()?;
+    if !changed {
+        return Ok(input);
+    }
+    Ok(Arc::new(ProjectionExec::try_new(exprs, input)?))
 }
 
 fn changes_target(clause: &MergeIntoClause) -> bool {

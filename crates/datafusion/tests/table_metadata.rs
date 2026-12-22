@@ -30,7 +30,7 @@ use iceberg::spec::{
     Schema, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{NamespaceIdent, TableIdent};
-use iceberg_datafusion::IcebergTableProvider;
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -67,6 +67,7 @@ async fn run(table: &FixtureTable, sql: &str) -> TestResult<String> {
 async fn fills_omitted_columns_with_their_write_default() -> TestResult {
     let int = |v| Literal::Primitive(PrimitiveLiteral::Int(v));
     let long = |v| Literal::Primitive(PrimitiveLiteral::Long(v));
+    let bytes = || Literal::Primitive(PrimitiveLiteral::Binary(vec![0xab, 0xcd]));
     let fields = || {
         vec![
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)),
@@ -91,6 +92,17 @@ async fn fills_omitted_columns_with_their_write_default() -> TestResult {
             optional(8, "u", PrimitiveType::Uuid)
                 .with_write_default(Literal::Primitive(PrimitiveLiteral::UInt128(1))),
             optional(9, "none", PrimitiveType::Int),
+            optional(10, "l", PrimitiveType::Long).with_write_default(long(1 << 40)),
+            optional(11, "f", PrimitiveType::Float)
+                .with_write_default(Literal::float(1.5_f32)),
+            optional(12, "dbl", PrimitiveType::Double)
+                .with_write_default(Literal::double(2.25)),
+            optional(13, "t", PrimitiveType::Time)
+                .with_write_default(long(3_600_000_000)),
+            optional(14, "tsn", PrimitiveType::Timestamp)
+                .with_write_default(long(1_700_000_000_000_000)),
+            optional(15, "bin", PrimitiveType::Binary).with_write_default(bytes()),
+            optional(16, "fix", PrimitiveType::Fixed(2)).with_write_default(bytes()),
         ]
     };
     let merge = |insert: &str| {
@@ -100,6 +112,8 @@ async fn fills_omitted_columns_with_their_write_default() -> TestResult {
         )
     };
     let query = "SELECT id, n, s, d, ts, price, b, encode(u, 'hex') AS u, none FROM t";
+    let more = "SELECT l, f, dbl, t, tsn, encode(bin, 'hex') AS bin,
+                       encode(fix, 'hex') AS fix FROM t";
     for write in [
         "INSERT INTO t (id) VALUES (1)".to_string(),
         "INSERT OVERWRITE t (id) VALUES (1)".to_string(),
@@ -109,6 +123,7 @@ async fn fills_omitted_columns_with_their_write_default() -> TestResult {
         let table = create_table(&fixtures, fields()).await?;
         run(&table, &write).await?;
         let rows = run(&table, query).await?;
+        let more = run(&table, more).await?;
         insta::allow_duplicates! {
             insta::assert_snapshot!(rows, @r"
             +----+---+-----+------------+----------------------+-------+------+----------------------------------+------+
@@ -117,11 +132,19 @@ async fn fills_omitted_columns_with_their_write_default() -> TestResult {
             | 1  | 7 | new | 2024-10-04 | 2023-11-14T22:13:20Z | 12.50 | true | 00000000000000000000000000000001 |      |
             +----+---+-----+------------+----------------------+-------+------+----------------------------------+------+
             ");
+            insta::assert_snapshot!(more, @r"
+            +---------------+-----+------+----------+---------------------+------+------+
+            | l             | f   | dbl  | t        | tsn                 | bin  | fix  |
+            +---------------+-----+------+----------+---------------------+------+------+
+            | 1099511627776 | 1.5 | 2.25 | 01:00:00 | 2023-11-14T22:13:20 | abcd | abcd |
+            +---------------+-----+------+----------+---------------------+------+------+
+            ");
         }
     }
 
     for write in [
         "INSERT INTO t (id, s) VALUES (1, NULL)".to_string(),
+        "INSERT OVERWRITE t (id, s) VALUES (1, NULL)".to_string(),
         merge("INSERT (id, s) VALUES (s.id, NULL)"),
     ] {
         let fixtures = FixtureCatalog::try_new().await?;
@@ -138,6 +161,106 @@ async fn fills_omitted_columns_with_their_write_default() -> TestResult {
             ");
         }
     }
+    Ok(())
+}
+
+/// The omitted columns' nulls are equal, although their types differ.
+#[tokio::test]
+async fn merges_nulls_into_timestamps_with_and_without_a_zone() -> TestResult {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = create_table(
+        &fixtures,
+        vec![
+            optional(1, "id", PrimitiveType::Int),
+            optional(2, "a", PrimitiveType::Timestamptz),
+            optional(3, "b", PrimitiveType::Timestamp),
+        ],
+    )
+    .await?;
+    run(&table, "INSERT INTO t VALUES (1, now(), now())").await?;
+    run(
+        &table,
+        "MERGE INTO t USING (VALUES (1), (2)) AS s(id) ON t.id = s.id
+         WHEN MATCHED THEN UPDATE SET id = 3
+         WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    )
+    .await?;
+    assert_eq!(
+        run(
+            &table,
+            "SELECT id, a IS NULL AS a, b IS NULL AS b FROM t ORDER BY id"
+        )
+        .await?,
+        run(
+            &table,
+            "SELECT * FROM (VALUES (2, true, true), (3, false, false)) AS r(id, a, b)
+                     ORDER BY id"
+        )
+        .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn applies_defaults_through_a_registered_catalog() -> TestResult {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = create_table(
+        &fixtures,
+        vec![
+            optional(1, "id", PrimitiveType::Int),
+            optional(2, "v", PrimitiveType::Int).with_write_default(Literal::int(7)),
+        ],
+    )
+    .await?;
+    let ctx = SessionContext::new();
+    let catalog = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+        .build()
+        .await?;
+    ctx.register_catalog("iceberg", Arc::new(catalog));
+    for write in [
+        "INSERT INTO iceberg.ns.t (id) VALUES (1)",
+        "MERGE INTO iceberg.ns.t AS t USING (VALUES (2)) AS s(id) ON t.id = s.id
+         WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    ] {
+        ctx.sql(write).await?.collect().await?;
+    }
+    assert_eq!(
+        run(&table, "SELECT id, v FROM t ORDER BY id").await?,
+        run(
+            &table,
+            "SELECT * FROM (VALUES (1, 7), (2, 7)) AS r(id, v) ORDER BY id"
+        )
+        .await?
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_defaults_too_large_for_their_type() -> TestResult {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ty = PrimitiveType::Decimal {
+        precision: 9,
+        scale: 0,
+    };
+    let default = Literal::Primitive(PrimitiveLiteral::Int128((1 << 32) + 1));
+    let table = create_table(
+        &fixtures,
+        vec![
+            optional(1, "id", PrimitiveType::Int),
+            optional(2, "d", ty).with_write_default(default),
+        ],
+    )
+    .await?;
+    for write in [
+        "INSERT INTO t (id) VALUES (1)",
+        "INSERT OVERWRITE t (id) VALUES (1)",
+        "MERGE INTO t USING (VALUES (1)) AS s(id) ON t.id = s.id
+         WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)",
+    ] {
+        let error = run(&table, write).await.unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+    run(&table, "SELECT * FROM t").await?;
     Ok(())
 }
 
