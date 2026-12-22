@@ -40,8 +40,8 @@ datafusion-proto = { version = "56.0.0", default-features = false }
 iceberg-datafusion = { path = "crates/datafusion" }
 iceberg-datafusion-test-tools = { path = "crates/test-tools" }
 datafusion-sqllogictest = "56.0.0"
-iceberg = { git = "https://github.com/aikidai/iceberg-rust", rev = "9471e3a8d8f79bde93230abe835e20df6af984cb" }
-iceberg-catalog-rest = { git = "https://github.com/aikidai/iceberg-rust", rev = "9471e3a8d8f79bde93230abe835e20df6af984cb" }
+iceberg = { git = "https://github.com/aikidai/iceberg-rust", rev = "3e84ed63fb00253b8d994cd35d8b22b61d08f4d6" }
+iceberg-catalog-rest = { git = "https://github.com/aikidai/iceberg-rust", rev = "3e84ed63fb00253b8d994cd35d8b22b61d08f4d6" }
 tokio = { version = "1.47", default-features = false, features = ["sync", "rt-multi-thread"] }
 toml = "1.1"
 tracing = "0.1.41"
