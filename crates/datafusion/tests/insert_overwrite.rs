@@ -34,10 +34,11 @@ use iceberg::spec::{
     UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
-use iceberg::{NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{CommitErrorKind, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_datafusion::write::IcebergCommitSink;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider, OverwriteMode,
+    from_datafusion_error,
 };
 use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable};
 
@@ -309,7 +310,7 @@ async fn rejects_concurrent_commits() -> Result<(), Box<dyn Error>> {
         assert!(
             error
                 .to_string()
-                .contains("IcebergError(PreconditionFailed)"),
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{change}: {error}"
         );
         assert_eq!(rows(&ctx).await?, before, "{change}");
@@ -361,7 +362,7 @@ async fn pins_a_statement_to_one_snapshot() -> Result<(), Box<dyn Error>> {
         assert!(
             error
                 .to_string()
-                .contains("IcebergError(PreconditionFailed)"),
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{sql}: {error}"
         );
     }
@@ -422,10 +423,13 @@ async fn rejects_a_stale_scan_of_the_replaced_table() -> Result<(), Box<dyn Erro
             .insert_into(&state, scan, InsertOp::Overwrite)
             .await
             .unwrap_err();
+        let error = from_datafusion_error(error);
+        let stale = ErrorKind::Commit(CommitErrorKind::StaleSnapshot);
+        assert_eq!(error.kind(), stale);
         assert_eq!(
-            error.strip_backtrace(),
-            "Execution error: Table ns.t changed while a statement that reads and writes \
-             it was being planned; run the statement again"
+            error.message(),
+            "Table ns.t changed while a statement that reads and writes it was being \
+             planned; run the statement again"
         );
     }
     Ok(())
@@ -887,7 +891,7 @@ async fn dynamic_rejects_concurrent_commits() -> Result<(), Box<dyn Error>> {
         assert!(
             error
                 .to_string()
-                .contains("IcebergError(PreconditionFailed)"),
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{error}"
         );
         assert_eq!(rows(&ctx).await?, before);

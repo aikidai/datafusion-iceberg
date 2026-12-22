@@ -24,9 +24,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{
-    DFSchemaRef, exec_datafusion_err, exec_err, not_impl_err, plan_err,
-};
+use datafusion::common::{DFSchemaRef, exec_datafusion_err, not_impl_err, plan_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -37,7 +35,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
-use iceberg::{Catalog, TableIdent};
+use iceberg::{Catalog, CommitErrorKind, Error, ErrorKind, TableIdent};
 
 use crate::read::{
     EagerFileScanTaskProvider, FileScanTaskProviderBuilder, IcebergDataSource,
@@ -372,11 +370,14 @@ fn check_reads_current_snapshot(
             && uuid == metadata.uuid()
             && snapshot != metadata.current_snapshot_id()
         {
-            return exec_err!(
-                "Table {} changed while a statement that reads and writes it was being planned; \
-                 run the statement again",
-                table.identifier()
-            );
+            return Err(to_datafusion_error(Error::new(
+                ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+                format!(
+                    "Table {} changed while a statement that reads and writes it was \
+                     being planned; run the statement again",
+                    table.identifier()
+                ),
+            )));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;

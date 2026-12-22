@@ -382,7 +382,7 @@ async fn rejects_concurrent_commits() -> TestResult {
         assert!(
             error
                 .to_string()
-                .contains("IcebergError(PreconditionFailed)"),
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{error}"
         );
         assert_eq!(snapshots(&table).await?, 2);
@@ -460,7 +460,9 @@ async fn rejects_a_stale_scan_of_the_target() -> TestResult {
         table.append().file(batch(&[(2, 20)])?).commit().await?;
         let error = plan_self_merge(&ctx, &provider, source).await.unwrap_err();
         assert!(
-            error.to_string().contains("run the statement again"),
+            error
+                .to_string()
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{error}"
         );
     }
