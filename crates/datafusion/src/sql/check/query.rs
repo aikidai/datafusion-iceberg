@@ -165,7 +165,8 @@ impl Checker<'_> {
         } = body
         {
             refuse(&[(
-                "ALL after INTERSECT or EXCEPT",
+                "ALL after INTERSECT or EXCEPT; leave it out, and number equal rows with \
+                 row_number() to keep duplicates",
                 *op != SetOperator::Union && is_all(*set_quantifier),
             )])?;
             scope = scope.nested();
@@ -464,14 +465,25 @@ impl Checker<'_> {
             | JoinOperator::LeftArrayJoin
             | JoinOperator::InnerArrayJoin => return Ok(()),
         };
+        let shows_one_table = matches!(
+            join_operator,
+            JoinOperator::Semi(_)
+                | JoinOperator::LeftSemi(_)
+                | JoinOperator::RightSemi(_)
+                | JoinOperator::Anti(_)
+                | JoinOperator::LeftAnti(_)
+                | JoinOperator::RightAnti(_)
+        );
         match constraint {
             JoinConstraint::On(expr) => self.expr(expr, scope),
             // Without common columns, the planner makes it a cross join.
-            JoinConstraint::Natural => refuse(&[(
-                "NATURAL in an outer, semi or anti join; use ON, and coalesce(a.id, b.id) for \
-                 the key",
-                !is_inner,
-            )]),
+            JoinConstraint::Natural => refuse(&[
+                ("NATURAL in a semi or anti join; use ON", shows_one_table),
+                (
+                    "NATURAL in an outer join; use ON, and coalesce(a.id, b.id) for the key",
+                    !is_inner,
+                ),
+            ]),
             JoinConstraint::Using(_) => refuse(&[(
                 "USING in a RIGHT or FULL JOIN; use ON, and coalesce(a.id, b.id) for the key",
                 takes_left_key,
@@ -500,7 +512,7 @@ impl Checker<'_> {
                     ("WITH ORDINALITY", *with_ordinality),
                     ("PARTITION", !partitions.is_empty()),
                     ("a path into a table", json_path.is_some()),
-                    ("TABLESAMPLE", sample.is_some()),
+                    ("TABLESAMPLE; use LIMIT or WHERE", sample.is_some()),
                     ("index hints", !index_hints.is_empty()),
                 ])?;
                 if let [ObjectNamePart::Identifier(name)] = name.0.as_slice() {
@@ -525,7 +537,7 @@ impl Checker<'_> {
                 alias,
                 sample,
             } => {
-                refuse(&[("TABLESAMPLE", sample.is_some())])?;
+                refuse(&[("TABLESAMPLE; use LIMIT or WHERE", sample.is_some())])?;
                 self.query(subquery, scope)?;
                 self.table_alias(alias.as_ref())
             }
@@ -695,7 +707,7 @@ fn check_recursive(query: &Query) -> Result<()> {
         }
     );
     refuse(&[(
-        "BY NAME in WITH RECURSIVE",
+        "BY NAME in WITH RECURSIVE; list the columns of both queries in the same order",
         matches!(
             **body,
             SetExpr::SetOperation {

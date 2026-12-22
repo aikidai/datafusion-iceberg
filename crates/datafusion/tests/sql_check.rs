@@ -173,6 +173,9 @@ const IGNORED: &[(&str, &str, &str)] = &[
     ("Expr::Interval, minus", "", "SELECT - INTERVAL '1 month 2 days'"),
     ("Expr::Interval, minus", "", "SELECT INTERVAL -'1 month 2 days'"),
     ("Expr::Interval, minus", "", "SELECT d - - INTERVAL '1 day 2 hours' FROM t"),
+    ("Expr::Interval, minus", "", "SELECT d + - INTERVAL -1 DAY FROM t"),
+    ("Expr::Interval, minus", "", "SELECT d + - INTERVAL - '1 day' FROM t"),
+    ("Expr::Interval, minus", "", "SELECT d + INTERVAL - - '1 day' FROM t"),
     ("Expr::Identifier, DEFAULT", "", "UPDATE dflt SET v = DEFAULT"),
     ("Expr::Identifier, DEFAULT", "", "UPDATE dflt SET v = (DEFAULT)"),
     ("Expr::Identifier, DEFAULT", "", "MERGE INTO dflt USING s ON dflt.id = s.id WHEN MATCHED THEN UPDATE SET v = DEFAULT"),
@@ -400,7 +403,7 @@ const HONORED: &[(&str, &str, &[&str])] = &[
     ("DuckDB", "SELECT array_transform(tags, x -> x * 2) FROM t", &["NULL", "[2, 4]", "[6, 8]", "[6]"]),
     ("", "SELECT CASE WHEN v > 5 THEN 'a' ELSE 'b' END, CASE id WHEN 1 THEN 2 END, coalesce(v, 0), nullif(v, 5) FROM t", &["a | NULL | 6 | 6", "a | NULL | 7 | 7", "b | 2 | 5 | NULL", "b | NULL | 0 | NULL"]),
     ("", "SELECT CAST(v AS BIGINT) AS a, v::TEXT AS b, TRY_CAST(name AS INT) AS c, CAST(v AS DECIMAL(10, 2)) AS d, CAST(name AS VARCHAR) AS e, CAST(v AS DOUBLE) AS f, CAST(v AS FLOAT) AS g FROM t", &["5 | 5 | NULL | 5.00 | anna | 5.0 | 5.0", "6 | 6 | NULL | 6.00 | a | 6.0 | 6.0", "7 | 7 | NULL | 7.00 | banana | 7.0 | 7.0", "NULL | NULL | NULL | NULL | NULL | NULL | NULL"]),
-    ("", "SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01T10:00:00', INTERVAL '1' DAY, INTERVAL '1 month 2 days', - INTERVAL '1' DAY, - (INTERVAL '1 month 2 days'), INTERVAL '-1 month 2 days'", &["2020-01-01 | 2020-01-01T10:00:00 | 1 days | 1 mons 2 days | -1 days | -1 mons -2 days | -1 mons 2 days"]),
+    ("", "SELECT DATE '2020-01-01', TIMESTAMP '2020-01-01T10:00:00', INTERVAL '1' DAY, INTERVAL '1 month 2 days', - INTERVAL '1' DAY, - (INTERVAL '1 month 2 days'), INTERVAL '-1 month 2 days', INTERVAL '-1 month -2 days', INTERVAL -3 DAY", &["2020-01-01 | 2020-01-01T10:00:00 | 1 days | 1 mons 2 days | -1 days | -1 mons -2 days | -1 mons 2 days | -1 mons -2 days | -3 days"]),
     ("", "SELECT CAST(d AS TIMESTAMP(3)) AS a, CAST(d AS TIMESTAMP WITHOUT TIME ZONE) AS b, CAST(d AS TIME) FROM t", &["2020-01-01T00:00:00 | 2020-01-01T00:00:00 | 00:00:00", "2020-01-02T10:00:00 | 2020-01-02T10:00:00 | 10:00:00", "2020-01-03T09:00:00 | 2020-01-03T09:00:00 | 09:00:00", "2020-01-04T05:00:00 | 2020-01-04T05:00:00 | 05:00:00"]),
     ("", "SELECT date_trunc('day', d), date_part('month', d) FROM t", &["2020-01-01T00:00:00 | 1", "2020-01-02T00:00:00 | 1", "2020-01-03T00:00:00 | 1", "2020-01-04T00:00:00 | 1"]),
     ("", "SELECT trim(' x '), trim(BOTH 'a' FROM name), trim(LEADING 'a' FROM name), trim(TRAILING 'a' FROM name) FROM t", &["x |  |  | ", "x | NULL | NULL | NULL", "x | banan | banana | banan", "x | nn | nna | ann"]),
@@ -577,11 +580,51 @@ async fn honors_time_zones_if_the_session_has_one() -> TestResult {
 }
 
 #[tokio::test]
-async fn suggests_array_agg() -> TestResult {
+async fn says_what_to_write_instead() -> TestResult {
     let planner = Planner::new().await?;
-    let statement = planner.parse("", "SELECT ARRAY(SELECT id FROM t)")?;
-    let error = planner.check(&statement).unwrap_err();
-    assert!(error.contains("array_agg"), "{error}");
+    for (sql, advice) in [
+        ("SELECT ARRAY(SELECT id FROM t)", "array_agg"),
+        (
+            "SELECT id FROM t EXCEPT ALL SELECT id FROM s",
+            "row_number()",
+        ),
+        ("SELECT nth_value(DISTINCT v, 2) FROM t", "SELECT DISTINCT"),
+        ("SELECT any_value(v ORDER BY v) FROM t", "first_value"),
+        ("SELECT abs(v) FILTER (WHERE v < 0) FROM t", "CASE WHEN"),
+        ("SELECT id FROM t NATURAL LEFT JOIN u", "coalesce"),
+        (
+            "SELECT d - - INTERVAL '1 day 02:00:00' FROM t",
+            "'-1 month -2 days'",
+        ),
+    ] {
+        let error = planner.check(&planner.parse("", sql)?).unwrap_err();
+        assert!(error.contains(advice), "{sql}: {error}");
+    }
+    let semi_join = planner.parse("", "SELECT id FROM t NATURAL LEFT SEMI JOIN u")?;
+    let error = planner.check(&semi_join).unwrap_err();
+    assert!(!error.contains("coalesce"), "{error}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn numbered_rows_replace_intersect_all() -> TestResult {
+    let planner = Planner::new().await?;
+    let numbered = |values: &str| {
+        format!(
+            "SELECT x, row_number() OVER (PARTITION BY x) AS n FROM (VALUES {values}) AS v(x)"
+        )
+    };
+    let (left, right) = (
+        numbered("(1), (1), (1), (NULL)"),
+        numbered("(1), (1), (NULL)"),
+    );
+    for (operator, expected) in [
+        ("INTERSECT", &["1", "1", "NULL"] as &[_]),
+        ("EXCEPT", &["1"]),
+    ] {
+        let sql = format!("SELECT x FROM ({left} {operator} {right})");
+        assert_eq!(planner.rows(planner.parse("", &sql)?).await?, expected);
+    }
     Ok(())
 }
 

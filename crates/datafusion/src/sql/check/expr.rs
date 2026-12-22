@@ -317,8 +317,8 @@ impl Checker<'_> {
 
     fn interval(&self, interval: &Interval, negated: bool, scope: Scope) -> Result<()> {
         refuse(&[(
-            "a minus before the second part of an INTERVAL; put the INTERVAL in parentheses, \
-             with the minus before them",
+            "a minus before an INTERVAL with several parts, or two minuses; give each part its \
+             own sign, as in INTERVAL '-1 month -2 days'",
             negates_one_part(&interval.value, negated),
         )])?;
         self.expr(&interval.value, scope)
@@ -422,9 +422,30 @@ impl Checker<'_> {
             Some((modifier, _)) => refuse(&[(&format!("{modifier} {name}"), true)]),
             None => Ok(()),
         };
-        match self.function_kind(name, over.is_some()) {
+        let kind = self.function_kind(name, over.is_some());
+        if matches!(kind, FunctionKind::Scalar { .. }) {
+            let part = format!("FILTER on the scalar function {name}; use CASE WHEN");
+            refuse(&[(&part, filter.is_some())])?;
+        }
+        if let FunctionKind::Aggregate(function) = &kind {
+            refuse(&[
+                (
+                    "DISTINCT in nth_value and approx_percentile_cont; aggregate over a \
+                     subquery with SELECT DISTINCT",
+                    is_distinct
+                        && matches!(
+                            function.name(),
+                            "nth_value" | "approx_percentile_cont"
+                        ),
+                ),
+                (
+                    "ORDER BY in any_value; use first_value",
+                    is_ordered && function.name() == "any_value",
+                ),
+            ])?;
+        }
+        match kind {
             FunctionKind::Scalar { resolves_names } => refuse_for(&[
-                ("FILTER on the scalar function", filter.is_some()),
                 ("OVER on the scalar function", over.is_some()),
                 (
                     "WITHIN GROUP on the scalar function",
@@ -449,26 +470,12 @@ impl Checker<'_> {
                         && !can_ignore_nulls,
                 ),
             ])?,
-            FunctionKind::Aggregate(function) => refuse_for(&[
-                (
-                    "DISTINCT in the aggregate function",
-                    is_distinct
-                        && matches!(
-                            function.name(),
-                            "nth_value" | "approx_percentile_cont"
-                        ),
-                ),
-                (
-                    "ORDER BY in the aggregate function",
-                    is_ordered && function.name() == "any_value",
-                ),
-                (
-                    "IGNORE NULLS and RESPECT NULLS on the aggregate function",
-                    over.is_some()
-                        && null_treatment.is_some()
-                        && !function.supports_null_handling_clause(),
-                ),
-            ])?,
+            FunctionKind::Aggregate(function) => refuse_for(&[(
+                "IGNORE NULLS and RESPECT NULLS on the aggregate function",
+                over.is_some()
+                    && null_treatment.is_some()
+                    && !function.supports_null_handling_clause(),
+            )])?,
             FunctionKind::Unknown => {}
         }
         if let Some(over) = over {
@@ -673,14 +680,16 @@ enum FunctionKind<'a> {
     Unknown,
 }
 
-/// Whether the planner puts a minus before `value` and leaves out the parts behind it.
+/// Whether the planner puts a minus before `value` that doesn't apply to all of it, or a
+/// second one.
 fn negates_one_part(value: &Expr, negated: bool) -> bool {
     match value {
         Expr::BinaryOp { left, right, .. } => {
             negated || negates_one_part(left, false) || negates_one_part(right, false)
         }
         Expr::UnaryOp { op, expr } => {
-            negates_one_part(expr, negated != (*op == UnaryOperator::Minus))
+            let is_minus = *op == UnaryOperator::Minus;
+            (negated && is_minus) || negates_one_part(expr, negated != is_minus)
         }
         Expr::Value(value) => match &value.value {
             Value::SingleQuotedString(text) | Value::DoubleQuotedString(text) => {
