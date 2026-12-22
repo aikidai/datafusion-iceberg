@@ -66,7 +66,8 @@ pub fn project_with_partition(
     let input_schema = input.schema();
 
     // Validate that input_schema matches the Iceberg table schema
-    // Strip metadata from both schemas before comparison to ignore metadata differences
+    // Strip metadata from both schemas before comparison to ignore metadata differences.
+    // `IcebergWriteExec` checks required columns for nulls.
     let expected_arrow_schema =
         schema_to_arrow_schema(table_schema.as_ref()).map_err(to_datafusion_error)?;
     let input_schema_cleaned =
@@ -74,7 +75,17 @@ pub fn project_with_partition(
     let expected_schema_cleaned = strip_metadata_from_schema(&expected_arrow_schema)
         .map_err(to_datafusion_error)?;
 
-    if input_schema_cleaned != expected_schema_cleaned {
+    let same_columns = input_schema_cleaned.fields().len()
+        == expected_schema_cleaned.fields().len()
+        && input_schema_cleaned
+            .fields()
+            .iter()
+            .zip(expected_schema_cleaned.fields())
+            .all(|(input, expected)| {
+                input.name() == expected.name()
+                    && input.data_type() == expected.data_type()
+            });
+    if !same_columns {
         return plan_err!(
             "Input schema does not match Iceberg table schema.\n\
              Expected schema: {expected_schema_cleaned}\n\

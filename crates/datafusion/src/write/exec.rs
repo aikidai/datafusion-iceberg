@@ -43,7 +43,9 @@ use datafusion::physical_plan::{
     InputDistributionRequirements, PlanProperties, execute_input_stream,
 };
 use futures::StreamExt;
-use iceberg::arrow::{FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN};
+use iceberg::arrow::{
+    FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN, schema_to_arrow_schema,
+};
 use iceberg::spec::{
     DataFile, DataFileFormat, FormatVersion, StructType, Transform,
     write_data_files_to_avro,
@@ -366,10 +368,21 @@ impl ExecutionPlan for IcebergWriteExec {
         let partition_type = self.table.metadata().default_partition_type().clone();
         let format_version = self.table.metadata().format_version();
 
+        let table_schema = schema_to_arrow_schema(self.table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        let input_schema = self.input.schema();
+        // With the table's nullability, so that a null in a required column fails.
+        let sink_fields = input_schema.fields().iter().map(|field| {
+            let nullable = table_schema
+                .field_with_name(field.name())
+                .map_or(field.is_nullable(), |column| column.is_nullable());
+            field.as_ref().clone().with_nullable(nullable)
+        });
+
         // Get input data
         let data = execute_input_stream(
             Arc::clone(&self.input),
-            self.input.schema(), // input schema may have projected column `_partition`
+            Arc::new(ArrowSchema::new(sink_fields.collect::<Vec<_>>())),
             partition,
             Arc::clone(&context),
         )?;

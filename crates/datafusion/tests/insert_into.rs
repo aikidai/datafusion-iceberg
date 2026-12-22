@@ -1118,6 +1118,83 @@ async fn partitions_by_the_written_columns() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// A source column's nullability may differ from the table's: only an actual null in a
+/// required column fails, before anything is committed.
+#[tokio::test]
+async fn checks_required_columns_for_nulls() -> Result<(), Box<dyn Error>> {
+    for partitioned in [false, true] {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let int = || Type::Primitive(PrimitiveType::Int);
+        let mut table = fixtures.table(
+            TableIdent::from_strs(["ns", "t"])?,
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", int()).into(),
+                    NestedField::optional(2, "v", int()).into(),
+                ])
+                .build()?,
+        );
+        if partitioned {
+            table = table.partition_by("v", Transform::Identity);
+        }
+        table.create().await?;
+        let ctx = SessionContext::new();
+        ctx.register_catalog(
+            "catalog",
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
+        );
+        for (source, second_id) in [("valid", Some(2)), ("invalid", None)] {
+            ctx.register_batch(
+                source,
+                RecordBatch::try_from_iter_with_nullable([
+                    (
+                        "id",
+                        Arc::new(Int32Array::from(vec![Some(1), second_id])) as ArrayRef,
+                        true,
+                    ),
+                    ("v", Arc::new(Int32Array::from(vec![10, 20])) as _, false),
+                ])?,
+            )?;
+        }
+
+        for source in ["valid", "invalid"] {
+            let result = ctx
+                .sql(&format!(
+                    "INSERT INTO catalog.ns.t SELECT id, v FROM {source}"
+                ))
+                .await?
+                .collect()
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                source == "valid",
+                "partitioned {partitioned}, {source}: {result:?}"
+            );
+        }
+        let batches = ctx
+            .sql("SELECT id, v FROM catalog.ns.t ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        let table = pretty_format_batches(&batches)?;
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(table, @r"
+            +----+----+
+            | id | v  |
+            +----+----+
+            | 1  | 10 |
+            | 2  | 20 |
+            +----+----+
+            ");
+        }
+    }
+    Ok(())
+}
+
 /// The files that each partition of a multi-partition source writes are
 /// gathered into one commit.
 #[tokio::test]
