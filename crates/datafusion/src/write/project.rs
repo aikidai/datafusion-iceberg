@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
-use datafusion::arrow::datatypes::{DataType, Schema as ArrowSchema};
-use datafusion::common::plan_err;
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::common::{internal_err, plan_err};
 use datafusion::error::Result;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::Column;
@@ -31,7 +31,9 @@ use iceberg::arrow::{
     PROJECTED_PARTITION_VALUE_COLUMN, PartitionValueCalculator, schema_to_arrow_schema,
     strip_metadata_from_schema,
 };
-use iceberg::spec::{PartitionSpec, SchemaRef as IcebergSchemaRef};
+use iceberg::spec::{
+    NestedFieldRef, PartitionSpec, Schema as IcebergSchema, SchemaRef as IcebergSchemaRef,
+};
 use iceberg::table::Table;
 
 use crate::to_datafusion_error;
@@ -100,6 +102,9 @@ pub fn project_with_partition(
 
 /// PhysicalExpr implementation for partition value calculation
 ///
+/// Its children are the columns it reads, so that optimizer rules can move it onto an
+/// input with another layout.
+///
 /// The [`PartitionValueCalculator`] cannot be serialized, so the spec and schema it
 /// was built from are retained for [`Self::try_new`] to rebuild from.
 #[derive(Debug, Clone)]
@@ -107,10 +112,13 @@ pub struct PartitionExpr {
     calculator: Arc<PartitionValueCalculator>,
     partition_spec: Arc<PartitionSpec>,
     table_schema: IcebergSchemaRef,
+    source_columns: Vec<Arc<dyn PhysicalExpr>>,
 }
 
 impl PartitionExpr {
-    /// Builds the expression from the spec and schema that define it.
+    /// Builds the expression from the spec and schema that define it, for an input
+    /// with the table's columns in table order. For another input, replace its
+    /// children.
     ///
     /// The calculator is built here rather than passed in, so it cannot drift from
     /// the retained inputs.
@@ -153,15 +161,24 @@ impl PartitionExpr {
         partition_spec: Arc<PartitionSpec>,
         table_schema: IcebergSchemaRef,
     ) -> Result<Self> {
-        let calculator = PartitionValueCalculator::try_new(
-            partition_spec.as_ref(),
-            table_schema.as_ref(),
-        )
-        .map_err(to_datafusion_error)?;
+        let sources = source_fields(&partition_spec, &table_schema)?;
+        let source_columns = sources
+            .iter()
+            .map(|(index, field)| Arc::new(Column::new(&field.name, *index)) as _)
+            .collect();
+        let source_schema = IcebergSchema::builder()
+            .with_schema_id(table_schema.schema_id())
+            .with_fields(sources.into_iter().map(|(_, field)| field))
+            .build()
+            .map_err(to_datafusion_error)?;
+        let calculator =
+            PartitionValueCalculator::try_new(partition_spec.as_ref(), &source_schema)
+                .map_err(to_datafusion_error)?;
         Ok(Self {
             calculator: Arc::new(calculator),
             partition_spec,
             table_schema,
+            source_columns,
         })
     }
 
@@ -178,13 +195,36 @@ impl PartitionExpr {
     }
 }
 
-// Equal when the spec and schema are equal. The calculator is derived from them, so
-// it takes no part. Both comparisons include `spec_id` and `schema_id`, which `Hash`
+/// The top-level columns of `schema` that `spec` reads, with their positions.
+fn source_fields(
+    spec: &PartitionSpec,
+    schema: &IcebergSchema,
+) -> Result<Vec<(usize, NestedFieldRef)>> {
+    let mut sources = vec![];
+    for (index, field) in schema.as_struct().fields().iter().enumerate() {
+        let column = IcebergSchema::builder()
+            .with_fields([field.clone()])
+            .build()
+            .map_err(to_datafusion_error)?;
+        if spec
+            .fields()
+            .iter()
+            .any(|partition| column.field_by_id(partition.source_id).is_some())
+        {
+            sources.push((index, field.clone()));
+        }
+    }
+    Ok(sources)
+}
+
+// Equal when the spec, schema and columns are equal. The calculator is derived from
+// the first two, so it takes no part. Both comparisons include `spec_id` and `schema_id`, which `Hash`
 // relies on.
 impl PartialEq for PartitionExpr {
     fn eq(&self, other: &Self) -> bool {
         self.partition_spec == other.partition_spec
             && self.table_schema == other.table_schema
+            && self.source_columns == other.source_columns
     }
 }
 
@@ -200,22 +240,44 @@ impl PhysicalExpr for PartitionExpr {
     }
 
     fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+        let mut fields = Vec::with_capacity(self.source_columns.len());
+        let mut arrays = Vec::with_capacity(self.source_columns.len());
+        for column in &self.source_columns {
+            let array = column.evaluate(batch)?.into_array(batch.num_rows())?;
+            fields.push(Field::new(
+                column.to_string(),
+                array.data_type().clone(),
+                true,
+            ));
+            arrays.push(array);
+        }
+        let sources = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), arrays)?;
         let array = self
             .calculator
-            .calculate(batch)
+            .calculate(&sources)
             .map_err(to_datafusion_error)?;
         Ok(ColumnarValue::Array(array))
     }
 
     fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
-        vec![]
+        self.source_columns.iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
-        _children: Vec<Arc<dyn PhysicalExpr>>,
+        children: Vec<Arc<dyn PhysicalExpr>>,
     ) -> Result<Arc<dyn PhysicalExpr>> {
-        Ok(self)
+        if children.len() != self.source_columns.len() {
+            return internal_err!(
+                "PartitionExpr expects {} children, but provided {}",
+                self.source_columns.len(),
+                children.len()
+            );
+        }
+        Ok(Arc::new(Self {
+            source_columns: children,
+            ..self.as_ref().clone()
+        }))
     }
 
     fn fmt_sql(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

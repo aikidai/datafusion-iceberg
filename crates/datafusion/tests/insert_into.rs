@@ -23,9 +23,9 @@ use std::error::Error;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{
-    Array, ArrayRef, Int32Array, RecordBatch, StringArray, UInt64Array,
+    Array, ArrayRef, AsArray, Int32Array, RecordBatch, StringArray, UInt64Array,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Int32Type};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::error::DataFusionError;
@@ -806,14 +806,15 @@ async fn reuses_aggregate_distribution_for_a_mixed_partition_spec()
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
           SortExec: expr=[id@0 ASC NULLS LAST, _partition@2 ASC NULLS LAST], preserve_partitioning=[true]
-            ProjectionExec: expr=[id@0 as id, CASE WHEN min(t.cat)@1 IS NOT NULL THEN min(t.cat)@1 ELSE 0 END as cat, iceberg_partition_values(id, cat_trunc) as _partition]
-              AggregateExec: mode=FinalPartitioned, gby=[id@0 as id], aggr=[min(t.cat)]
-                RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=2
-                  AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[min(t.cat)]
-                    ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
-                      UnionExec
-                        DataSourceExec: partitions=1, partition_sizes=[1]
-                        DataSourceExec: partitions=1, partition_sizes=[1]
+            ProjectionExec: expr=[id@0 as id, cat@1 as cat, iceberg_partition_values(id, cat_trunc) as _partition]
+              ProjectionExec: expr=[id@0 as id, CASE WHEN min(t.cat)@1 IS NOT NULL THEN min(t.cat)@1 ELSE 0 END as cat]
+                AggregateExec: mode=FinalPartitioned, gby=[id@0 as id], aggr=[min(t.cat)]
+                  RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=2
+                    AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[min(t.cat)]
+                      ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+                        UnionExec
+                          DataSourceExec: partitions=1, partition_sizes=[1]
+                          DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     Ok(())
 }
@@ -1031,6 +1032,89 @@ async fn rejects_inserts_with_an_invalid_fanout_property() -> Result<(), Box<dyn
     Execution error: DataInvalid => Invalid value for write.datafusion.fanout.enabled: provided string was not `true` or `false`
     ");
 
+    Ok(())
+}
+
+/// Partition values come from the columns being written, also when the optimizer merges
+/// the projection that computes them into one that renames, reorders or computes columns.
+#[tokio::test]
+async fn partitions_by_the_written_columns() -> Result<(), Box<dyn Error>> {
+    for (statement, fanout) in [
+        ("INSERT INTO", "true"),
+        ("INSERT INTO", "false"),
+        ("INSERT OVERWRITE", "true"),
+    ] {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let int = || Type::Primitive(PrimitiveType::Int);
+        fixtures
+            .table(
+                TableIdent::from_strs(["ns", "t"])?,
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::required(1, "v", int()).into(),
+                        NestedField::required(2, "id", int()).into(),
+                        NestedField::required(3, "b", int()).into(),
+                    ])
+                    .build()?,
+            )
+            .partition_by("id", Transform::Identity)
+            .partition_by("b", Transform::Bucket(4))
+            .property("write.datafusion.fanout.enabled", fanout)
+            .create()
+            .await?;
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(2),
+        );
+        ctx.register_catalog(
+            "catalog",
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
+        );
+        let column = |values: [i32; 2]| Arc::new(Int32Array::from(values.to_vec())) as _;
+        ctx.register_batch(
+            "source",
+            RecordBatch::try_from_iter([
+                ("x", column([100, 200])),
+                ("y", column([1, 2])),
+                ("z", column([7, 8])),
+            ])?,
+        )?;
+
+        ctx.sql(&format!(
+            "{statement} catalog.ns.t SELECT z AS v, x AS id, y + 1 AS b FROM source"
+        ))
+        .await?
+        .collect()
+        .await?;
+        for (filter, expected) in [
+            ("id = 100", [7, 100, 2]),
+            ("id = 200", [8, 200, 3]),
+            ("b = 2", [7, 100, 2]),
+            ("b = 3", [8, 200, 3]),
+        ] {
+            let batches = ctx
+                .sql(&format!("SELECT v, id, b FROM catalog.ns.t WHERE {filter}"))
+                .await?
+                .collect()
+                .await?;
+            let rows: Vec<Vec<i32>> = batches
+                .iter()
+                .flat_map(|batch| {
+                    (0..batch.num_rows()).map(|row| {
+                        batch
+                            .columns()
+                            .iter()
+                            .map(|column| column.as_primitive::<Int32Type>().value(row))
+                            .collect()
+                    })
+                })
+                .collect();
+            assert_eq!(rows, [expected], "{statement}, fanout {fanout}, {filter}");
+        }
+    }
     Ok(())
 }
 
