@@ -23,6 +23,7 @@ mod filter_pushdown;
 mod insert_into;
 mod insert_overwrite;
 mod limit_pushdown;
+mod merge_into;
 mod metadata_tables;
 mod page_index;
 #[cfg(feature = "proto")]
