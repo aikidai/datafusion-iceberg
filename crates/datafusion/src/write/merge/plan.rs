@@ -50,7 +50,7 @@ use iceberg::metadata_columns::{
 use iceberg::spec::FormatVersion;
 use iceberg::table::Table;
 
-use super::exec::{IcebergMergeWriteExec, OP_COLUMN, RowOp};
+use super::exec::{IcebergMergeWriteExec, OP_COLUMN, RowChanges, RowOp};
 use super::sink::IcebergMergeSink;
 use crate::table_provider::provider::scan_table;
 
@@ -79,13 +79,15 @@ pub(crate) struct Merge {
 /// source ──────────────────────────┘
 ///  → projection                picks each row's clause, then its new values and operation
 ///  → (optimizer) hash exchange on _file and local sort on _file, _pos, operation
-///  → IcebergMergeWriteExec     rewrites the files that contain changed rows
+///  → IcebergMergeWriteExec     rewrites the files that contain changed rows, or lists
+///                              the changed rows and writes only their new versions
 ///  → CoalescePartitionsExec
-///  → DataSinkExec              with an `IcebergMergeSink`: one overwrite transaction
+///  → DataSinkExec              with an `IcebergMergeSink`: one transaction
 /// ```
 ///
-/// The join keeps every target row, because the unchanged rows of a rewritten file
-/// are written again. A merge that only inserts rewrites no files, so it uses an
+/// To rewrite files, the join keeps every target row, because the unchanged rows of a
+/// rewritten file are written again. In merge-on-read mode it keeps only the rows that a
+/// clause can apply to. A merge that only inserts rewrites no files, so it uses an
 /// anti join that reads just the target columns in the `ON` condition.
 pub(crate) async fn plan_merge(
     state: &dyn Session,
@@ -95,16 +97,41 @@ pub(crate) async fn plan_merge(
     merge: Merge,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     validate(&target_schema, &merge)?;
-    let insert_only = !merge.clauses.iter().any(changes_target);
-    let logical = logical_plan(&table, &target_schema, &merge, insert_only)?;
+    let changes = if merge.clauses.iter().any(changes_target) {
+        row_changes(&table, "write.merge.mode")?
+    } else {
+        RowChanges::None
+    };
+    let logical = logical_plan(&table, &target_schema, &merge, changes)?;
     let input = state.create_physical_plan(&logical).await?;
     let input = restore_time_zones(input, &target_schema)?;
-    let write = IcebergMergeWriteExec::try_new(table.clone(), input, !insert_only)?;
+    let write = IcebergMergeWriteExec::try_new(table.clone(), input, changes)?;
     Ok(Arc::new(DataSinkExec::new(
         Arc::new(CoalescePartitionsExec::new(Arc::new(write))),
         Arc::new(IcebergMergeSink::new(table, catalog)),
         None,
     )))
+}
+
+/// Reads the table property `mode`. Without deletion vectors, tables below format version 3
+/// are always changed copy-on-write.
+fn row_changes(table: &Table, mode: &str) -> Result<RowChanges> {
+    let metadata = table.metadata();
+    let value = metadata.properties().get(mode).map(String::as_str);
+    match value
+        .unwrap_or("copy-on-write")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "copy-on-write" => Ok(RowChanges::CopyOnWrite),
+        "merge-on-read" if metadata.format_version() < FormatVersion::V3 => {
+            Ok(RowChanges::CopyOnWrite)
+        }
+        "merge-on-read" => Ok(RowChanges::MergeOnRead),
+        other => plan_err!(
+            "Invalid Iceberg {mode} '{other}', expected 'copy-on-write' or 'merge-on-read'"
+        ),
+    }
 }
 
 /// DataFusion compares timestamp literals without their time zone, so it can merge the
@@ -196,8 +223,9 @@ fn logical_plan(
     table: &Table,
     target_schema: &ArrowSchemaRef,
     merge: &Merge,
-    insert_only: bool,
+    changes: RowChanges,
 ) -> Result<LogicalPlan> {
+    let insert_only = changes == RowChanges::None;
     let target = LogicalPlanBuilder::scan(
         TARGET,
         provider_as_source(Arc::new(MergeTarget::new(table.clone(), target_schema))),
@@ -231,10 +259,14 @@ fn logical_plan(
     let joined = if insert_only {
         source.join_on(target.build()?, JoinType::LeftAnti, [on])?
     } else {
-        let join_type = if inserts {
-            JoinType::Full
-        } else {
-            JoinType::Left
+        let by_source = MergeIntoClauseKind::NotMatchedBySource;
+        let all_target_rows = changes == RowChanges::CopyOnWrite
+            || merge.clauses.iter().any(|clause| clause.kind == by_source);
+        let join_type = match (all_target_rows, inserts) {
+            (true, true) => JoinType::Full,
+            (true, false) => JoinType::Left,
+            (false, true) => JoinType::Right,
+            (false, false) => JoinType::Inner,
         };
         target.join_on(source.build()?, join_type, [on])?
     };
@@ -277,6 +309,8 @@ fn logical_plan(
             target_column(RESERVED_COL_NAME_POS),
         )
     };
+    let keep = (changes != RowChanges::MergeOnRead)
+        .then(|| (file.clone().is_not_null(), lit(RowOp::Keep as i8)));
     let row_op = case(
         merge
             .clauses
@@ -290,7 +324,7 @@ fn logical_plan(
                 };
                 (is_clause(index), lit(op as i8))
             })
-            .chain([(file.clone().is_not_null(), lit(RowOp::Keep as i8))]),
+            .chain(keep),
         null(&DataType::Int8)?,
     );
     let op_column = Expr::Column(Column::new_unqualified(OP_COLUMN));
