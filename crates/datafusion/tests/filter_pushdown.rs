@@ -24,10 +24,12 @@ mod tests {
         Array, ArrayRef, AsArray, Float64Array, RecordBatch, StringArray,
     };
     use datafusion::arrow::datatypes::Int64Type;
+    use datafusion::arrow::util::pretty::pretty_format_batches;
     use datafusion::error::Result;
+    use datafusion::physical_plan::displayable;
     use datafusion::prelude::SessionContext;
     use iceberg::TableIdent;
-    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, StructType, Type};
     use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProviderFactory};
     use iceberg_datafusion_test_tools::{
         FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory, TaxiTableOptions,
@@ -188,6 +190,71 @@ mod tests {
         +-------+
         ");
 
+        Ok(())
+    }
+
+    /// Iceberg fails on filters on the fields of an optional struct.
+    #[tokio::test]
+    async fn does_not_push_down_filters_on_nested_fields() -> Result<(), Box<dyn Error>> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let fields = StructType::new(vec![
+            NestedField::optional(3, "a", Type::Primitive(PrimitiveType::Int)).into(),
+            NestedField::optional(4, "b", Type::Primitive(PrimitiveType::Double)).into(),
+        ]);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+                NestedField::optional(2, "st", Type::Struct(fields)).into(),
+            ])
+            .build()?;
+        fixtures
+            .table(TableIdent::from_strs(["ns", "t"])?, schema)
+            .create()
+            .await?;
+        let catalog = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+            .build()
+            .await?;
+        let ctx = SessionContext::new();
+        ctx.register_catalog("catalog", Arc::new(catalog));
+        ctx.sql(
+            "INSERT INTO catalog.ns.t VALUES
+                (1, named_struct('a', 1, 'b', 1.5)),
+                (2, named_struct('a', 2, 'b', CAST('NaN' AS DOUBLE))),
+                (3, named_struct('a', NULL, 'b', NULL)),
+                (4, NULL)",
+        )
+        .await?
+        .collect()
+        .await?;
+
+        for (filter, ids, pushed) in [
+            ("st['a'] = 2", "2", None),
+            ("st['a'] <> 2", "1", None),
+            ("st['a'] < 3000000000", "1,2", None),
+            ("st['a'] NOT IN (2, 5, 6, 7)", "1", None),
+            ("st['a'] IS NULL", "3,4", None),
+            ("st['a'] IS NOT NULL", "1,2", None),
+            ("isnan(st['b'])", "2", None),
+            ("NOT isnan(st['b'])", "1", None),
+            ("id > 1 AND st['a'] IS NULL", "3,4", Some("id > 1")),
+            ("id = 1 OR st['a'] = 2", "1,2", None),
+        ] {
+            let from = format!("FROM catalog.ns.t WHERE {filter}");
+            let query = format!(
+                "SELECT string_agg(CAST(id AS TEXT), ',' ORDER BY id) AS ids {from}"
+            );
+            let rows = ctx.sql(&query).await?.collect().await?;
+            let rows = pretty_format_batches(&rows)?.to_string();
+            let found = rows.lines().nth(3).unwrap_or_default();
+            assert_eq!(found.trim_matches(['|', ' ']), ids, "{filter}");
+
+            let plan = ctx.sql(&format!("SELECT id {from}")).await?;
+            let plan = plan.create_physical_plan().await?;
+            let plan = displayable(plan.as_ref()).indent(false).to_string();
+            let predicate = plan.split_once("predicate=").map(|(_, p)| p.trim_end());
+            assert_eq!(predicate, pushed, "{filter}: {plan}");
+        }
         Ok(())
     }
 
