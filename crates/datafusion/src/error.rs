@@ -19,6 +19,9 @@ use datafusion::error::DataFusionError;
 use iceberg::{CommitErrorKind, Error, ErrorKind};
 
 /// Converts a datafusion error into an iceberg error.
+///
+/// The kind of a failed write tells whether it was committed. Nothing was if the kind is
+/// [`ErrorKind::Commit`] with any [`CommitErrorKind`] but `StateUnknown`.
 pub fn from_datafusion_error(error: DataFusionError) -> Error {
     let mut inner = &error;
     loop {
@@ -65,9 +68,14 @@ fn parse_iceberg_error_kind(context: &str) -> Option<ErrorKind> {
         "TableAlreadyExists" => Some(ErrorKind::TableAlreadyExists),
         "NamespaceNotFound" => Some(ErrorKind::NamespaceNotFound),
         "TableNotFound" => Some(ErrorKind::TableNotFound),
+        "NotIcebergTable" => Some(ErrorKind::NotIcebergTable),
         "FeatureUnsupported" => Some(ErrorKind::FeatureUnsupported),
         "CommitConflict" => Some(ErrorKind::Commit(CommitErrorKind::Conflict)),
         "CommitStaleSnapshot" => Some(ErrorKind::Commit(CommitErrorKind::StaleSnapshot)),
+        "CommitPartitionSpecChanged" => {
+            Some(ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged))
+        }
+        "CommitTableReplaced" => Some(ErrorKind::Commit(CommitErrorKind::TableReplaced)),
         "CommitStateUnknown" => Some(ErrorKind::Commit(CommitErrorKind::StateUnknown)),
         _ => None,
     }
@@ -99,6 +107,21 @@ mod tests {
 
         assert_eq!(roundtripped.kind(), ErrorKind::DataInvalid);
         assert_eq!(roundtripped.to_string(), "DataInvalid => invalid manifest");
+    }
+
+    #[test]
+    fn roundtrips_every_commit_error_kind() {
+        for kind in [
+            ErrorKind::NotIcebergTable,
+            ErrorKind::Commit(CommitErrorKind::Conflict),
+            ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+            ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged),
+            ErrorKind::Commit(CommitErrorKind::TableReplaced),
+            ErrorKind::Commit(CommitErrorKind::StateUnknown),
+        ] {
+            let error = to_datafusion_error(Error::new(kind, "failed"));
+            assert_eq!(from_datafusion_error(error).kind(), kind);
+        }
     }
 
     #[test]

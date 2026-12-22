@@ -246,9 +246,14 @@ impl FixtureTable {
         let Ok([delete]) = <[DataFile; 1]>::try_from(files) else {
             return exec_err!("expected one position-delete file");
         };
-        self.commit_files(std::slice::from_ref(&delete), Operation::Delete)
-            .await?;
+        self.add_delete_file(&delete).await?;
         Ok(delete)
+    }
+
+    /// Commits a written position or equality delete file to a V2 table.
+    pub async fn add_delete_file(&mut self, delete: &DataFile) -> Result<()> {
+        self.commit_files(std::slice::from_ref(delete), Operation::Delete)
+            .await
     }
 
     async fn commit_files(

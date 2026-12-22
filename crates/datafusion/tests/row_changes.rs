@@ -171,8 +171,8 @@ impl TestTable {
     }
 
     /// Commits an equality delete file for the rows with `id` in partition `v = 0`.
-    async fn delete_equal_ids(&self, id: i32) -> TestResult {
-        let table = self.load().await?;
+    async fn delete_equal_ids(fixture: &mut FixtureTable, id: i32) -> TestResult {
+        let table = fixture.table().clone();
         let metadata = table.metadata();
         let schema = metadata.current_schema().clone();
         let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone())?;
@@ -196,12 +196,9 @@ impl TestTable {
         writer
             .write(RecordBatch::try_new(arrow_schema, columns.to_vec())?)
             .await?;
-        let tx = Transaction::new(&table);
-        tx.row_delta()
-            .add_delete_files(writer.close().await?)
-            .apply(tx)?
-            .commit(self.catalog.as_ref())
-            .await?;
+        for file in writer.close().await? {
+            fixture.add_delete_file(&file).await?;
+        }
         Ok(())
     }
 
@@ -630,7 +627,7 @@ async fn deleted_rows_never_come_back() -> TestResult {
                 .await?;
             let deleted = [(&files[0], 0), (&files[0], 3), (&files[1], 1)];
             fixture.delete_positions(&deleted).await?;
-            table.delete_equal_ids(7).await?;
+            TestTable::delete_equal_ids(&mut fixture, 7).await?;
             if upgrade {
                 table.upgrade().await?;
             }
@@ -832,7 +829,8 @@ async fn follows_partition_spec_changes() -> TestResult {
         };
         action.apply(tx)?.commit(table.catalog.as_ref()).await?;
         let error = collect(plan, table.ctx.task_ctx()).await.unwrap_err();
-        assert!(error.to_string().contains("partition spec"), "{error}");
+        let changed = ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged);
+        assert_eq!(from_datafusion_error(error).kind(), changed);
         assert_eq!(
             table.values().await?,
             [(1, Some(0)), (2, Some(0)), (3, Some(1))]
