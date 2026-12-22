@@ -20,6 +20,8 @@
 mod column_defaults;
 mod factory;
 pub(crate) mod provider;
+mod row_change;
 
 pub use factory::IcebergTableProviderFactory;
 pub use provider::{IcebergTableProvider, IcebergTableSource};
+pub use row_change::prepare_row_changes;

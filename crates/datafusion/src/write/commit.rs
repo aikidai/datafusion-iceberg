@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
@@ -30,8 +30,8 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::Catalog;
 use iceberg::spec::{
-    DataFile, Literal, ManifestContentType, ManifestFile, PrimitiveLiteral,
-    PrimitiveType, Struct, StructType, read_data_files_from_avro,
+    DataFile, DataFileFormat, Literal, ManifestContentType, ManifestFile,
+    PrimitiveLiteral, PrimitiveType, Struct, StructType, read_data_files_from_avro,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
@@ -231,7 +231,8 @@ pub(crate) async fn check_one_partition_spec(table: &Table) -> Result<()> {
         manifest.partition_spec_id != default
             && (manifest.has_added_files() || manifest.has_existing_files())
     };
-    if live_data_files_in(table, others).await?.is_empty() {
+    let files = live_files_in(table, ManifestContentType::Data, others).await?;
+    if files.is_empty() {
         return Ok(());
     }
     exec_err!(
@@ -309,13 +310,35 @@ fn current_partition(file: &DataFile, partition_type: &StructType) -> Result<Str
 
 /// The data files in the current snapshot of `table`.
 pub(crate) async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
-    live_data_files_in(table, |_| true).await
+    live_files_in(table, ManifestContentType::Data, |_| true).await
 }
 
-/// The data files in the current snapshot of `table`, from the manifests `include`
-/// accepts.
-async fn live_data_files_in(
+/// How many rows each deletion vector in the current snapshot of `table` deletes, by the
+/// path of its data file.
+pub(crate) async fn live_deletion_vector_sizes(
     table: &Table,
+) -> Result<HashMap<String, u64>> {
+    let files = live_files_in(table, ManifestContentType::Deletes, |_| true).await?;
+    let vectors = files
+        .into_iter()
+        .filter(|file| file.file_format() == DataFileFormat::Puffin);
+    Ok(vectors
+        .filter_map(|file| Some((file.referenced_data_file()?, file.record_count())))
+        .collect())
+}
+
+pub(crate) async fn has_delete_files(table: &Table) -> Result<bool> {
+    let files = live_files_in(table, ManifestContentType::Deletes, |_| true).await?;
+    Ok(files
+        .iter()
+        .any(|file| file.file_format() != DataFileFormat::Puffin))
+}
+
+/// The data or delete files in the current snapshot of `table`, from the manifests
+/// `include` accepts.
+async fn live_files_in(
+    table: &Table,
+    content: ManifestContentType,
     include: impl Fn(&ManifestFile) -> bool,
 ) -> Result<Vec<DataFile>> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
@@ -329,9 +352,7 @@ async fn live_data_files_in(
     let manifests: Vec<ManifestFile> = manifest_list
         .entries()
         .iter()
-        .filter(|manifest| {
-            manifest.content == ManifestContentType::Data && include(manifest)
-        })
+        .filter(|manifest| manifest.content == content && include(manifest))
         .cloned()
         .collect();
     let files: Vec<Vec<DataFile>> = stream::iter(manifests.into_iter().map(|manifest| {

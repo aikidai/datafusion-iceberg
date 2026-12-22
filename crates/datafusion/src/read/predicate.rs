@@ -22,7 +22,7 @@ use datafusion::logical_expr::expr::{InList, ScalarFunction};
 use datafusion::logical_expr::{BinaryExpr, Expr, Like, Operator};
 use datafusion::scalar::ScalarValue;
 use iceberg::expr::{BinaryExpression, Predicate, PredicateOperator, Reference};
-use iceberg::spec::{Datum, PrimitiveLiteral};
+use iceberg::spec::{Datum, PrimitiveLiteral, Schema};
 
 /// A filter converted to an iceberg [`Predicate`].
 enum Converted {
@@ -45,28 +45,58 @@ impl Converted {
 /// Converts DataFusion filters ([`Expr`]) to an iceberg [`Predicate`].
 /// If none of the filters could be converted, return `None` which adds no predicates to the scan operation.
 /// If the conversion was successful, return the converted predicates combined with an AND operator.
+/// Assumes that columns have primitive types, as Iceberg can't test others for null.
 pub fn convert_filters_to_predicate(filters: &[Expr]) -> Option<Predicate> {
+    convert_filters(filters, &|_| true)
+}
+
+/// [`convert_filters_to_predicate`] for columns of `schema`.
+pub(crate) fn convert_filters_for_schema(
+    filters: &[Expr],
+    schema: &Schema,
+) -> Option<Predicate> {
+    convert_filters(filters, &|column| {
+        schema
+            .field_by_name(column)
+            .is_none_or(|field| field.field_type.is_primitive())
+    })
+}
+
+fn convert_filters(filters: &[Expr], is_primitive: IsPrimitive) -> Option<Predicate> {
     filters
         .iter()
-        .filter_map(predicate)
+        .filter_map(|filter| predicate(filter, is_primitive))
         .map(Converted::into_predicate)
         .reduce(Predicate::and)
 }
 
+/// Whether the column with this name has a primitive type.
+type IsPrimitive<'a> = &'a dyn Fn(&str) -> bool;
+
 /// Converts a filter expression, or returns `None` if no part of it can be
 /// pushed down.
-fn predicate(expr: &Expr) -> Option<Converted> {
+fn predicate(expr: &Expr, is_primitive: IsPrimitive) -> Option<Converted> {
     let exact = match expr {
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::And,
             right,
-        }) => return and(predicate(left), predicate(right)),
+        }) => {
+            return and(
+                predicate(left, is_primitive),
+                predicate(right, is_primitive),
+            );
+        }
         Expr::BinaryExpr(BinaryExpr {
             left,
             op: Operator::Or,
             right,
-        }) => return Some(or(predicate(left)?, predicate(right)?)),
+        }) => {
+            return Some(or(
+                predicate(left, is_primitive)?,
+                predicate(right, is_primitive)?,
+            ));
+        }
         Expr::BinaryExpr(binary) => return comparison(binary),
         // A bare column in filter position is a boolean check (`col = true`, and
         // `col = false` under `NOT`). Both are exact because null matches neither
@@ -76,7 +106,7 @@ fn predicate(expr: &Expr) -> Option<Converted> {
         Expr::Column(column) => Reference::new(column.name()).equal_to(Datum::bool(true)),
         Expr::Not(inner) => match column(inner) {
             Some(column) => column.equal_to(Datum::bool(false)),
-            None => match predicate(inner)? {
+            None => match predicate(inner, is_primitive)? {
                 Converted::Exact(p) => !p,
                 Converted::Implied(_) => return None,
             },
@@ -94,8 +124,10 @@ fn predicate(expr: &Expr) -> Option<Converted> {
                 None => column.is_in(datums),
             }
         }
-        Expr::IsNull(expr) => column(expr)?.is_null(),
-        Expr::IsNotNull(expr) => column(expr)?.is_not_null(),
+        Expr::IsNull(expr) => column(expr).filter(|c| is_primitive(c.name()))?.is_null(),
+        Expr::IsNotNull(expr) => column(expr)
+            .filter(|c| is_primitive(c.name()))?
+            .is_not_null(),
         // Only a simple prefix pattern (`'prefix%'`) is pushed down. Iceberg's
         // StartsWith is case-sensitive, so ILIKE isn't.
         Expr::Like(Like {
@@ -233,11 +265,7 @@ fn float_comparison(column: Reference, op: PredicateOperator, value: f64) -> Con
 /// Compares `column` with a number other than NaN.
 fn number_comparison(column: Reference, op: PredicateOperator, value: f64) -> Predicate {
     if value != 0.0 {
-        return Predicate::Binary(BinaryExpression::new(
-            op,
-            column,
-            Datum::double(value),
-        ));
+        return Predicate::Binary(BinaryExpression::new(op, column, number(value)));
     }
     // A zero stands for both -0.0 and 0.0, which Iceberg orders -0.0 < 0.0.
     match op {
@@ -258,6 +286,15 @@ fn number_comparison(column: Reference, op: PredicateOperator, value: f64) -> Pr
     }
 }
 
+/// Iceberg takes an infinite double for a value outside the range of a float column.
+fn number(value: f64) -> Datum {
+    if value.is_infinite() {
+        Datum::float(value as f32)
+    } else {
+        Datum::double(value)
+    }
+}
+
 /// Converts `column IN (values)`, or `NOT IN` if `negated`, for float `values`:
 /// a row matches if it equals any of them, as compared by [`float_comparison`].
 fn float_in_list(column: Reference, values: &[f64], negated: bool) -> Converted {
@@ -266,7 +303,7 @@ fn float_in_list(column: Reference, values: &[f64], negated: bool) -> Converted 
     let numbers: Vec<Datum> = values
         .iter()
         .filter(|value| !value.is_nan() && **value != 0.0)
-        .map(|value| Datum::double(*value))
+        .map(|value| number(*value))
         .collect();
     let mut matches = if numbers.is_empty() {
         Predicate::AlwaysFalse

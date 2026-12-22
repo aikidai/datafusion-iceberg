@@ -16,6 +16,7 @@
 // under the License.
 //! `MERGE INTO`, by rewriting the data files that contain changed rows.
 
+pub(crate) mod delete_all;
 pub(crate) mod exec;
 pub(crate) mod plan;
 pub(crate) mod sink;

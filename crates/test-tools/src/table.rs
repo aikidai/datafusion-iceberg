@@ -25,8 +25,8 @@ use datafusion::error::Result;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::memory::MemoryCatalog;
 use iceberg::spec::{
-    NullOrder, Schema, SortDirection, SortField, SortOrder, TableMetadata, Transform,
-    UnboundPartitionField, UnboundPartitionSpec,
+    FormatVersion, NullOrder, Schema, SortDirection, SortField, SortOrder, TableMetadata,
+    Transform, UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::{Catalog, MetadataLocation, TableCreation, TableIdent};
@@ -48,6 +48,7 @@ pub struct TableBuilder {
     partition_fields: Vec<(String, Transform)>,
     sort_fields: Vec<(String, SortDirection, NullOrder)>,
     properties: HashMap<String, String>,
+    format_version: FormatVersion,
 }
 
 impl TableBuilder {
@@ -65,6 +66,7 @@ impl TableBuilder {
             partition_fields: Vec::new(),
             sort_fields: Vec::new(),
             properties: HashMap::new(),
+            format_version: FormatVersion::V2,
         }
     }
 
@@ -101,8 +103,13 @@ impl TableBuilder {
         self
     }
 
-    /// Creates the table in the catalog, with format version 2, creating its
-    /// namespace too if needed.
+    /// Sets the format version, 2 by default. [`Append`] only writes to version 2.
+    pub fn format_version(mut self, format_version: FormatVersion) -> Self {
+        self.format_version = format_version;
+        self
+    }
+
+    /// Creates the table in the catalog, creating its namespace too if needed.
     pub async fn create(self) -> Result<FixtureTable> {
         let mut partition_spec = UnboundPartitionSpec::builder();
         for (column, transform) in self.partition_fields {
@@ -157,6 +164,7 @@ impl TableBuilder {
                     .partition_spec(partition_spec.build())
                     .sort_order(sort_order.build_unbound().map_err(df_err)?)
                     .properties(self.properties)
+                    .format_version(self.format_version)
                     .build(),
             )
             .await

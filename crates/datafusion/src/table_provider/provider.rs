@@ -24,28 +24,33 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{
-    DFSchemaRef, exec_datafusion_err, exec_err, not_impl_err, plan_err,
-};
+use datafusion::common::{DFSchemaRef, ToDFSchema, exec_datafusion_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::Result;
-use datafusion::logical_expr::dml::{InsertOp, MergeIntoClause};
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
+use datafusion::error::{DataFusionError, Result};
+use datafusion::logical_expr::dml::{
+    InsertOp, MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
+};
+use datafusion::logical_expr::simplify::SimplifyContext;
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, lit};
+use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
-use iceberg::{Catalog, TableIdent};
+use iceberg::{Catalog, CommitErrorKind, Error, ErrorKind, TableIdent};
 
 use crate::read::{
     EagerFileScanTaskProvider, FileScanTaskProviderBuilder, IcebergDataSource,
     LazyFileScanTaskProvider,
 };
 use crate::table_provider::column_defaults::column_defaults;
-use crate::write::commit::{IcebergCommitSink, check_one_partition_spec};
+use crate::write::commit::{
+    IcebergCommitSink, check_one_partition_spec, has_delete_files,
+};
 use crate::write::exec::IcebergWriteExec;
+use crate::write::merge::delete_all::plan_delete_all;
 use crate::write::merge::plan::{Merge, plan_merge};
 use crate::write::project::project_with_partition;
 use crate::{IcebergDataFusionConfig, OverwriteMode, to_datafusion_error};
@@ -172,6 +177,60 @@ impl IcebergTableProvider {
         }
     }
 
+    pub(crate) async fn change_rows(
+        &self,
+        state: &dyn Session,
+        condition: Option<Expr>,
+        action: MergeIntoAction,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (catalog, table) = self.resolve_for_write().await?;
+        let schema = Arc::new(self.schema.as_ref().clone().to_dfschema()?);
+        let condition = condition
+            .map(|condition| simplify(state, condition, &schema))
+            .transpose()?
+            .filter(|condition| *condition != lit(true));
+        let deletes = matches!(action, MergeIntoAction::Delete);
+        if deletes && condition.is_none() && !has_delete_files(&table).await? {
+            return Ok(plan_delete_all(table, catalog));
+        }
+        let merge = Merge {
+            source: None,
+            schema,
+            clauses: vec![MergeIntoClause {
+                kind: MergeIntoClauseKind::Matched,
+                predicate: condition,
+                action,
+            }],
+            column_defaults: HashMap::new(),
+            mode_property: if deletes {
+                "write.delete.mode"
+            } else {
+                "write.update.mode"
+            },
+        };
+        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+    }
+
+    pub(crate) async fn merge(
+        &self,
+        state: &dyn Session,
+        source: Arc<dyn ExecutionPlan>,
+        merge_schema: DFSchemaRef,
+        on: Expr,
+        clauses: Vec<MergeIntoClause>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (catalog, table) = self.resolve_for_write().await?;
+        check_reads_current_snapshot(&source, &table)?;
+        let merge = Merge {
+            source: Some((source, on)),
+            schema: merge_schema,
+            clauses,
+            column_defaults: self.column_defaults.clone(),
+            mode_property: "write.merge.mode",
+        };
+        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+    }
+
     /// The catalog to commit to and the table to write, whose schema is this
     /// provider's.
     async fn resolve_for_write(&self) -> Result<(Arc<dyn Catalog>, Table)> {
@@ -186,20 +245,12 @@ impl IcebergTableProvider {
         let current = schema_to_arrow_schema(table.metadata().current_schema())
             .map_err(to_datafusion_error)?;
         if current != *self.schema {
-            return plan_err!(
-                "The schema of {} changed while the statement was being planned; \
-                 run it again",
-                table.identifier()
-            );
+            return Err(changed_while_planning("schema", &table));
         }
         // Defaults aren't part of the Arrow schema.
         let defaults = column_defaults(table.metadata().current_schema())?;
         if defaults != self.column_defaults {
-            return plan_err!(
-                "The column defaults of {} changed while the statement was being \
-                 planned; run it again",
-                table.identifier()
-            );
+            return Err(changed_while_planning("column defaults", &table));
         }
         Ok((Arc::clone(catalog), table))
     }
@@ -233,7 +284,7 @@ impl TableProvider for IcebergTableProvider {
             snapshot_id,
             &self.schema,
             projection,
-            filters,
+            ScanFilters::Rows(filters),
             limit,
         )
         .await
@@ -290,23 +341,69 @@ impl TableProvider for IcebergTableProvider {
 
     async fn merge_into(
         &self,
-        state: &dyn Session,
-        source: Arc<dyn ExecutionPlan>,
-        merge_schema: DFSchemaRef,
-        on: Expr,
-        clauses: Vec<MergeIntoClause>,
+        _state: &dyn Session,
+        _source: Arc<dyn ExecutionPlan>,
+        _merge_schema: DFSchemaRef,
+        _on: Expr,
+        _clauses: Vec<MergeIntoClause>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (catalog, table) = self.resolve_for_write().await?;
-        check_reads_current_snapshot(&source, &table)?;
-        let merge = Merge {
-            source,
-            schema: merge_schema,
-            on,
-            clauses,
-            column_defaults: self.column_defaults.clone(),
-        };
-        plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
+        refuse_unprepared()
     }
+
+    async fn delete_from(
+        &self,
+        _state: &dyn Session,
+        _filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        refuse_unprepared()
+    }
+
+    async fn update(
+        &self,
+        _state: &dyn Session,
+        _assignments: Vec<(String, Expr)>,
+        _filters: Vec<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        refuse_unprepared()
+    }
+}
+
+/// DataFusion passes neither all parts of the statement nor a sign that it left some out.
+fn refuse_unprepared() -> Result<Arc<dyn ExecutionPlan>> {
+    not_impl_err!(
+        "MERGE, UPDATE and DELETE on an Iceberg table must be planned with \
+         iceberg_datafusion::sql::create_logical_plan"
+    )
+}
+
+fn changed_while_planning(what: &str, table: &Table) -> DataFusionError {
+    to_datafusion_error(Error::new(
+        ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+        format!(
+            "The {what} of {} changed while the statement was being planned; run it again",
+            table.identifier()
+        ),
+    ))
+}
+
+/// Undoes the casts of type coercion among others, as files can't be skipped by those.
+fn simplify(state: &dyn Session, condition: Expr, schema: &DFSchemaRef) -> Result<Expr> {
+    let context = SimplifyContext::builder()
+        .with_config_options(Arc::clone(state.config().options()))
+        .with_schema(Arc::clone(schema))
+        .with_query_execution_start_time(
+            state.execution_props().query_execution_start_time,
+        )
+        .build();
+    ExprSimplifier::new(context).simplify(condition)
+}
+
+/// What a scan's filters may leave out. Neither has to leave out everything that doesn't
+/// match.
+pub(crate) enum ScanFilters<'a> {
+    Rows(&'a [Expr]),
+    /// Only files that have no matching row.
+    Files(&'a [Expr]),
 }
 
 /// Scans `table` for the projected columns of `schema`, which may include Iceberg
@@ -317,9 +414,13 @@ pub(crate) async fn scan_table(
     snapshot_id: Option<i64>,
     schema: &SchemaRef,
     projection: Option<&[usize]>,
-    filters: &[Expr],
+    filters: ScanFilters<'_>,
     limit: Option<usize>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let (filters, whole_files) = match filters {
+        ScanFilters::Rows(filters) => (filters, false),
+        ScanFilters::Files(filters) => (filters, true),
+    };
     let schema = project_schema(schema, projection)?;
     let tasks = FileScanTaskProviderBuilder::new(
         state.task_ctx(),
@@ -328,6 +429,7 @@ pub(crate) async fn scan_table(
     )
     .with_snapshot_id(snapshot_id)
     .with_filters(filters)
+    .with_whole_files(whole_files)
     .build()
     .await?;
     let source = IcebergDataSource::builder(
@@ -372,11 +474,14 @@ fn check_reads_current_snapshot(
             && uuid == metadata.uuid()
             && snapshot != metadata.current_snapshot_id()
         {
-            return exec_err!(
-                "Table {} changed while a statement that reads and writes it was being planned; \
-                 run the statement again",
-                table.identifier()
-            );
+            return Err(to_datafusion_error(Error::new(
+                ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+                format!(
+                    "Table {} changed while a statement that reads and writes it was \
+                     being planned; run the statement again",
+                    table.identifier()
+                ),
+            )));
         }
         Ok(TreeNodeRecursion::Continue)
     })?;

@@ -19,25 +19,27 @@ use datafusion::error::DataFusionError;
 use iceberg::{CommitErrorKind, Error, ErrorKind};
 
 /// Converts a datafusion error into an iceberg error.
+///
+/// After a failed write whose kind isn't [`ErrorKind::Commit`], or is `StateUnknown`, the
+/// table may have changed.
 pub fn from_datafusion_error(error: DataFusionError) -> Error {
-    // Sibling readers can receive the same planning error.
     let mut inner = &error;
-    while let DataFusionError::Shared(shared) = inner {
-        inner = shared;
+    loop {
+        match inner {
+            // Sibling readers can receive the same planning error.
+            DataFusionError::Shared(shared) => inner = shared,
+            DataFusionError::Context(context, source) => {
+                if let Some(kind) = parse_iceberg_error_kind(context)
+                    && let DataFusionError::Execution(message) = source.as_ref()
+                {
+                    return Error::new(kind, strip_error_kind(kind, message));
+                }
+                // The planner names the statement and table around a provider's error.
+                inner = source;
+            }
+            _ => return unexpected_datafusion_error(error.to_string()),
+        }
     }
-    let fallback_message = inner.to_string();
-    let DataFusionError::Context(context, error) = inner else {
-        return unexpected_datafusion_error(fallback_message);
-    };
-
-    let Some(kind) = parse_iceberg_error_kind(context) else {
-        return unexpected_datafusion_error(fallback_message);
-    };
-    let DataFusionError::Execution(message) = error.as_ref() else {
-        return unexpected_datafusion_error(fallback_message);
-    };
-
-    Error::new(kind, strip_error_kind(kind, message))
 }
 
 /// Converts an iceberg error into a datafusion error.
@@ -66,8 +68,14 @@ fn parse_iceberg_error_kind(context: &str) -> Option<ErrorKind> {
         "TableAlreadyExists" => Some(ErrorKind::TableAlreadyExists),
         "NamespaceNotFound" => Some(ErrorKind::NamespaceNotFound),
         "TableNotFound" => Some(ErrorKind::TableNotFound),
+        "NotIcebergTable" => Some(ErrorKind::NotIcebergTable),
         "FeatureUnsupported" => Some(ErrorKind::FeatureUnsupported),
         "CommitConflict" => Some(ErrorKind::Commit(CommitErrorKind::Conflict)),
+        "CommitStaleSnapshot" => Some(ErrorKind::Commit(CommitErrorKind::StaleSnapshot)),
+        "CommitPartitionSpecChanged" => {
+            Some(ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged))
+        }
+        "CommitTableReplaced" => Some(ErrorKind::Commit(CommitErrorKind::TableReplaced)),
         "CommitStateUnknown" => Some(ErrorKind::Commit(CommitErrorKind::StateUnknown)),
         _ => None,
     }
@@ -88,7 +96,7 @@ fn strip_error_kind(kind: ErrorKind, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use datafusion::error::DataFusionError;
-    use iceberg::{Error, ErrorKind};
+    use iceberg::{CommitErrorKind, Error, ErrorKind};
 
     use super::{from_datafusion_error, to_datafusion_error};
 
@@ -102,10 +110,38 @@ mod tests {
     }
 
     #[test]
+    fn roundtrips_every_commit_error_kind() {
+        for kind in [
+            ErrorKind::NotIcebergTable,
+            ErrorKind::Commit(CommitErrorKind::Conflict),
+            ErrorKind::Commit(CommitErrorKind::StaleSnapshot),
+            ErrorKind::Commit(CommitErrorKind::PartitionSpecChanged),
+            ErrorKind::Commit(CommitErrorKind::TableReplaced),
+            ErrorKind::Commit(CommitErrorKind::StateUnknown),
+        ] {
+            let error = to_datafusion_error(Error::new(kind, "failed"));
+            assert_eq!(from_datafusion_error(error).kind(), kind);
+        }
+    }
+
+    #[test]
     fn preserves_the_kind_of_a_shared_planning_error() {
         let error = Error::new(ErrorKind::DataInvalid, "invalid manifest");
         let shared = DataFusionError::Shared(to_datafusion_error(error).into());
         assert_eq!(from_datafusion_error(shared).kind(), ErrorKind::DataInvalid);
+    }
+
+    #[test]
+    fn finds_a_stale_snapshot_inside_the_context_of_a_statement() {
+        let kind = ErrorKind::Commit(CommitErrorKind::StaleSnapshot);
+        let error = to_datafusion_error(Error::new(kind, "another snapshot is current"));
+        let error = error.context("DELETE operation on table 't'");
+        let error = from_datafusion_error(error);
+        assert_eq!(error.kind(), kind);
+        assert_eq!(
+            error.to_string(),
+            "CommitStaleSnapshot => another snapshot is current"
+        );
     }
 
     #[test]

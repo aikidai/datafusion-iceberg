@@ -15,7 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 use std::any::Any;
+use std::collections::HashSet;
 use std::fmt::Formatter;
+use std::future::ready;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
@@ -38,7 +40,7 @@ use uuid::Uuid;
 use super::eager::EagerFileScanTaskProvider;
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
 use crate::IcebergDataFusionConfig;
-use crate::read::convert_filters_to_predicate;
+use crate::read::convert_filters_for_schema;
 use crate::to_datafusion_error;
 
 /// Snapshot summary field from the spec's "Optional Snapshot Summary Fields".
@@ -56,6 +58,8 @@ pub struct LazyFileScanTaskProvider {
     snapshot_id: Option<i64>,
     projection: Vec<String>,
     predicate: Option<Predicate>,
+    /// Plans the files to read, if `scan` must return all their rows.
+    candidates: Option<Arc<TableScan>>,
     target_partitions: usize,
 }
 
@@ -118,7 +122,7 @@ impl LazyFileScanTaskProvider {
             );
         }
         let current_snapshot_of = self.current_snapshot_of();
-        let mut tasks = self.scan.plan_files().await.map_err(to_datafusion_error)?;
+        let mut tasks = self.plan_files().await.map_err(to_datafusion_error)?;
         let mut groups = Vec::new();
         let mut partition = 0;
         while let Some(task) = tasks.try_next().await.map_err(to_datafusion_error)? {
@@ -133,6 +137,22 @@ impl LazyFileScanTaskProvider {
         }
         Ok(EagerFileScanTaskProvider::try_new(groups)?
             .with_current_snapshot_of(current_snapshot_of))
+    }
+
+    async fn plan_files(&self) -> iceberg::Result<FileScanTaskStream> {
+        let tasks = self.scan.plan_files().await?;
+        let Some(candidates) = &self.candidates else {
+            return Ok(tasks);
+        };
+        let paths: HashSet<String> = candidates
+            .plan_files()
+            .await?
+            .map_ok(|task| task.data_file_path().to_string())
+            .try_collect()
+            .await?;
+        Ok(tasks
+            .try_filter(move |task| ready(paths.contains(task.data_file_path())))
+            .boxed())
     }
 
     /// The table's UUID and the snapshot that was current when the scan was planned.
@@ -175,6 +195,12 @@ impl LazyFileScanTaskProvider {
     pub fn predicate(&self) -> Option<&Predicate> {
         self.predicate.as_ref()
     }
+
+    /// Whether the scan returns all rows of the files that [`Self::predicate`] selects,
+    /// instead of also filtering their rows.
+    pub fn reads_whole_files(&self) -> bool {
+        self.candidates.is_some()
+    }
 }
 
 /// Builds a task provider for the columns of a projected Arrow schema.
@@ -207,6 +233,7 @@ pub struct FileScanTaskProviderBuilder {
     projected_schema: SchemaRef,
     snapshot_id: Option<i64>,
     predicate: Option<Predicate>,
+    whole_files: bool,
 }
 
 impl FileScanTaskProviderBuilder {
@@ -222,6 +249,7 @@ impl FileScanTaskProviderBuilder {
             projected_schema,
             snapshot_id: None,
             predicate: None,
+            whole_files: false,
         }
     }
 
@@ -241,7 +269,15 @@ impl FileScanTaskProviderBuilder {
     /// Pushes down supported parts of DataFusion filters. The caller must still
     /// apply the original filters, as unsupported parts are omitted.
     pub fn with_filters(self, filters: &[Expr]) -> Self {
-        self.with_predicate(convert_filters_to_predicate(filters))
+        let schema = self.table.metadata().current_schema();
+        let predicate = convert_filters_for_schema(filters, schema);
+        self.with_predicate(predicate)
+    }
+
+    /// With `true`, uses the filters only to prune files, and reads all rows of the rest.
+    pub fn with_whole_files(mut self, whole_files: bool) -> Self {
+        self.whole_files = whole_files;
+        self
     }
 
     /// Resolves the snapshot, validates projection and builds the configured provider.
@@ -266,14 +302,22 @@ impl FileScanTaskProviderBuilder {
         }
         // TableScan resolves and retains the snapshot without discovering files.
         // Keep that same scan for execution and its snapshot for statistics.
-        let mut scan = self.table.scan().select(&projection);
-        if let Some(snapshot_id) = self.snapshot_id {
-            scan = scan.snapshot_id(snapshot_id);
-        }
-        if let Some(predicate) = &self.predicate {
-            scan = scan.with_filter(predicate.clone());
-        }
-        let scan = Arc::new(scan.build().map_err(to_datafusion_error)?);
+        let build_scan = |predicate: Option<&Predicate>| {
+            let mut scan = self.table.scan().select(&projection);
+            if let Some(snapshot_id) = self.snapshot_id {
+                scan = scan.snapshot_id(snapshot_id);
+            }
+            if let Some(predicate) = predicate {
+                scan = scan.with_filter(predicate.clone());
+            }
+            scan.build().map(Arc::new).map_err(to_datafusion_error)
+        };
+        let filtered = build_scan(self.predicate.as_ref())?;
+        let (scan, candidates) = if self.whole_files && self.predicate.is_some() {
+            (build_scan(None)?, Some(filtered))
+        } else {
+            (filtered, None)
+        };
         let discovery = LazyFileScanTaskProvider {
             table: self.table,
             scan,
@@ -281,6 +325,7 @@ impl FileScanTaskProviderBuilder {
             projection,
             snapshot_id: self.snapshot_id,
             predicate: self.predicate,
+            candidates,
             target_partitions,
         };
         if IcebergDataFusionConfig::from_config_or_default(self.context.session_config())
@@ -315,7 +360,7 @@ impl FileScanTaskProvider for LazyFileScanTaskProvider {
             return exec_err!("Invalid Iceberg scan partition {partition}");
         }
         if self.target_partitions == 1 {
-            return Ok(stream::once(async move { self.scan.plan_files().await })
+            return Ok(stream::once(async move { self.plan_files().await })
                 .try_flatten()
                 .map_err(to_datafusion_error)
                 .boxed());
@@ -337,7 +382,7 @@ impl FileScanTaskProvider for LazyFileScanTaskProvider {
                 }
                 StreamState::NotStarted => {}
             }
-            match self.scan.plan_files().await {
+            match self.plan_files().await {
                 Ok(tasks) => {
                     let mut fanout =
                         PartitionedFanout::new(self.target_partitions, tasks);
@@ -398,7 +443,12 @@ impl FileScanTaskProvider for LazyFileScanTaskProvider {
     fn fmt_as(&self, f: &mut Formatter) -> std::fmt::Result {
         write!(f, ", provider=lazy")?;
         if let Some(predicate) = &self.predicate {
-            write!(f, ", predicate={predicate}")?;
+            let name = if self.reads_whole_files() {
+                "file_predicate"
+            } else {
+                "predicate"
+            };
+            write!(f, ", {name}={predicate}")?;
         }
         Ok(())
     }
