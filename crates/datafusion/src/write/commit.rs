@@ -178,7 +178,7 @@ impl DataSink for IcebergCommitSink {
             return Ok(0);
         }
 
-        let tx = Transaction::new(&self.table);
+        let tx = Transaction::new(&self.table).require_default_partition_spec();
         let tx = if self.overwrite {
             tx.overwrite()
                 .add_data_files(data_files)

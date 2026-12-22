@@ -17,6 +17,7 @@
 
 //! DataFusion table access for live and detached Iceberg tables.
 
+mod column_defaults;
 mod factory;
 pub(crate) mod provider;
 

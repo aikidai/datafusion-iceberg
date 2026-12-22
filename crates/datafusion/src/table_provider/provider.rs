@@ -16,6 +16,7 @@
 // under the License.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -42,6 +43,7 @@ use crate::read::{
     EagerFileScanTaskProvider, FileScanTaskProviderBuilder, IcebergDataSource,
     LazyFileScanTaskProvider,
 };
+use crate::table_provider::column_defaults::column_defaults;
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
@@ -54,6 +56,8 @@ use crate::write::project::project_with_partition;
 pub struct IcebergTableProvider {
     source: IcebergTableSource,
     schema: SchemaRef,
+    /// By column name. Writes fail if a default can't be represented.
+    column_defaults: HashMap<String, Expr>,
 }
 
 /// The information needed to reopen a live table or reproduce a detached scan.
@@ -101,6 +105,8 @@ impl IcebergTableProvider {
         Ok(Self {
             source: IcebergTableSource::Catalog { catalog, ident },
             schema: Arc::new(schema),
+            column_defaults: column_defaults(table.metadata().current_schema())
+                .unwrap_or_default(),
         })
     }
 
@@ -110,9 +116,12 @@ impl IcebergTableProvider {
     pub fn pinned(catalog: Arc<dyn Catalog>, table: Table) -> Result<Self> {
         let schema = schema_to_arrow_schema(table.metadata().current_schema())
             .map_err(to_datafusion_error)?;
+        let column_defaults =
+            column_defaults(table.metadata().current_schema()).unwrap_or_default();
         Ok(Self {
             source: IcebergTableSource::Pinned { catalog, table },
             schema: Arc::new(schema),
+            column_defaults,
         })
     }
 
@@ -138,6 +147,7 @@ impl IcebergTableProvider {
         Ok(Self {
             source: IcebergTableSource::Static { table, snapshot_id },
             schema: Arc::new(schema),
+            column_defaults: HashMap::new(),
         })
     }
 
@@ -182,6 +192,15 @@ impl IcebergTableProvider {
                 table.identifier()
             );
         }
+        // Defaults aren't part of the Arrow schema.
+        let defaults = column_defaults(table.metadata().current_schema())?;
+        if defaults != self.column_defaults {
+            return plan_err!(
+                "The column defaults of {} changed while the statement was being \
+                 planned; run it again",
+                table.identifier()
+            );
+        }
         Ok((Arc::clone(catalog), table))
     }
 }
@@ -194,6 +213,10 @@ impl TableProvider for IcebergTableProvider {
 
     fn table_type(&self) -> TableType {
         TableType::Base
+    }
+
+    fn get_column_default(&self, column: &str) -> Option<&Expr> {
+        self.column_defaults.get(column)
     }
 
     async fn scan(
@@ -273,6 +296,7 @@ impl TableProvider for IcebergTableProvider {
             schema: merge_schema,
             on,
             clauses,
+            column_defaults: self.column_defaults.clone(),
         };
         plan_merge(state, table, catalog, Arc::clone(&self.schema), merge).await
     }

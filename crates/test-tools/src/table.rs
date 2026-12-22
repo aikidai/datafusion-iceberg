@@ -239,7 +239,7 @@ impl FixtureTable {
     /// without touching the table's files. Fails if the catalog's table no
     /// longer points at this handle's metadata, e.g. after an `INSERT INTO`
     /// through the catalog, instead of silently discarding that change.
-    pub(crate) async fn commit(&mut self, metadata: TableMetadata) -> Result<()> {
+    pub async fn commit(&mut self, metadata: TableMetadata) -> Result<()> {
         let location = MetadataLocation::from_str(self.metadata_location()?)
             .map_err(df_err)?
             .with_next_version();

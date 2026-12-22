@@ -16,6 +16,7 @@
 // under the License.
 //! Plans a `MERGE INTO` as a join of the target and the source.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -65,6 +66,8 @@ pub(crate) struct Merge {
     pub schema: Arc<DFSchema>,
     pub on: Expr,
     pub clauses: Vec<MergeIntoClause>,
+    /// Values for the columns an `INSERT` leaves out, by column name.
+    pub column_defaults: HashMap<String, Expr>,
 }
 
 /// Plans `merge` into the current snapshot of `table`.
@@ -194,6 +197,7 @@ fn logical_plan(
     let resolver = Resolver {
         merge_schema: &merge.schema,
         target_schema,
+        column_defaults: &merge.column_defaults,
     };
     let on = resolver.resolve(&merge.on, false)?;
     let inserts = merge
@@ -271,6 +275,7 @@ fn logical_plan(
 struct Resolver<'a> {
     merge_schema: &'a DFSchema,
     target_schema: &'a ArrowSchema,
+    column_defaults: &'a HashMap<String, Expr>,
 }
 
 impl Resolver<'_> {
@@ -357,7 +362,10 @@ impl Resolver<'_> {
                     let value = position.and_then(|position| values.get(position));
                     Some(match value {
                         Some(value) => self.resolve(value, true)?,
-                        None => null(field.data_type())?,
+                        None => match self.column_defaults.get(field.name()) {
+                            Some(default) => default.clone(),
+                            None => null(field.data_type())?,
+                        },
                     })
                 }
                 MergeIntoAction::Delete => None,

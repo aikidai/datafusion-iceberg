@@ -133,7 +133,7 @@ impl DataSink for IcebergMergeSink {
             return internal_err!("A rewritten data file isn't in the merged snapshot");
         }
 
-        let tx = Transaction::new(&self.table);
+        let tx = Transaction::new(&self.table).require_default_partition_spec();
         tx.overwrite()
             .add_data_files(added)
             .delete_data_files(removed)

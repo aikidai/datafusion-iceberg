@@ -3408,7 +3408,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/aikidai/iceberg-rust?rev=925473df3429b867642728b8c48367b8ca4e9a90#925473df3429b867642728b8c48367b8ca4e9a90"
+source = "git+https://github.com/aikidai/iceberg-rust?rev=9471e3a8d8f79bde93230abe835e20df6af984cb#9471e3a8d8f79bde93230abe835e20df6af984cb"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3469,7 +3469,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
-source = "git+https://github.com/aikidai/iceberg-rust?rev=925473df3429b867642728b8c48367b8ca4e9a90#925473df3429b867642728b8c48367b8ca4e9a90"
+source = "git+https://github.com/aikidai/iceberg-rust?rev=9471e3a8d8f79bde93230abe835e20df6af984cb#9471e3a8d8f79bde93230abe835e20df6af984cb"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3554,7 +3554,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/aikidai/iceberg-rust?rev=925473df3429b867642728b8c48367b8ca4e9a90#925473df3429b867642728b8c48367b8ca4e9a90"
+source = "git+https://github.com/aikidai/iceberg-rust?rev=9471e3a8d8f79bde93230abe835e20df6af984cb#9471e3a8d8f79bde93230abe835e20df6af984cb"
 dependencies = [
  "proc-macro2",
  "quote",

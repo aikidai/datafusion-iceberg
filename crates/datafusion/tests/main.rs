@@ -34,3 +34,4 @@ mod scan_metrics;
 mod schema_evolution;
 mod statistics;
 mod table_lookup;
+mod table_metadata;
