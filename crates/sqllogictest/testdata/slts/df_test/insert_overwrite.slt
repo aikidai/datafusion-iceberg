@@ -71,3 +71,27 @@ query ITT rowsort
 SELECT * FROM default.default.test_partitioned_table
 ----
 3 books atlas
+
+# In dynamic mode only the partitions that receive rows are replaced
+query I
+INSERT INTO default.default.test_partitioned_table VALUES (4, 'toys', 'kite'), (5, 'food', 'bread')
+----
+2
+
+statement ok
+SET iceberg.write.overwrite_mode = 'dynamic'
+
+query I
+INSERT OVERWRITE default.default.test_partitioned_table VALUES (6, 'toys', 'ball')
+----
+1
+
+query ITT rowsort
+SELECT * FROM default.default.test_partitioned_table
+----
+3 books atlas
+5 food bread
+6 toys ball
+
+statement error expected 'full' or 'dynamic'
+SET iceberg.write.overwrite_mode = 'partitions'
