@@ -21,6 +21,7 @@ mod external_table;
 mod file_scan_task_provider;
 mod filter_pushdown;
 mod insert_into;
+mod insert_overwrite;
 mod limit_pushdown;
 mod metadata_tables;
 mod page_index;

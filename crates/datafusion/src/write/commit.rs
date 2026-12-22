@@ -23,12 +23,14 @@ use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::common::{exec_datafusion_err, exec_err};
 use datafusion::datasource::sink::DataSink;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::Catalog;
-use iceberg::spec::{DataFile, read_data_files_from_avro};
+use iceberg::spec::{
+    DataFile, ManifestContentType, ManifestFile, read_data_files_from_avro,
+};
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
@@ -36,8 +38,12 @@ use super::IcebergWriteExec;
 use super::exec::DATA_FILES_COL_NAME;
 use crate::to_datafusion_error;
 
+/// How many manifests to read at once when listing the files to replace.
+const MANIFEST_READ_CONCURRENCY: usize = 16;
+
 /// Commits the data files an [`IcebergWriteExec`] wrote, in one
-/// [`Transaction::fast_append`].
+/// [`Transaction::fast_append`], or in one [`Transaction::overwrite`] that also
+/// removes the table's existing data files, see [`Self::with_overwrite`].
 ///
 /// Run it in a [`DataSinkExec`] over the write. The `DataSinkExec` outputs one
 /// row holding the number of rows committed. It reads only partition 0 of its
@@ -51,6 +57,7 @@ use crate::to_datafusion_error;
 pub struct IcebergCommitSink {
     table: Table,
     catalog: Arc<dyn Catalog>,
+    overwrite: bool,
     schema: ArrowSchemaRef,
 }
 
@@ -60,8 +67,24 @@ impl IcebergCommitSink {
         Self {
             table,
             catalog,
+            overwrite: false,
             schema: IcebergWriteExec::make_result_schema(),
         }
+    }
+
+    /// Whether the commit replaces the table's rows instead of adding to them.
+    ///
+    /// An overwrite removes every data file in the current snapshot of the table
+    /// passed to [`Self::new`]. The commit fails if another snapshot is current by
+    /// then.
+    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+        self.overwrite = overwrite;
+        self
+    }
+
+    /// Whether the commit replaces the table's rows.
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
     }
 
     /// The catalog this sink commits through.
@@ -77,10 +100,13 @@ impl IcebergCommitSink {
 
 impl DisplayAs for IcebergCommitSink {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
-        let table = self.table.identifier();
+        write!(f, "IcebergCommitSink(table={}", self.table.identifier())?;
+        if self.overwrite {
+            write!(f, ", overwrite=true")?;
+        }
         match t {
             DisplayFormatType::Default | DisplayFormatType::TreeRender => {
-                write!(f, "IcebergCommitSink(table={table})")
+                write!(f, ")")
             }
             DisplayFormatType::Verbose => {
                 // The fields on one line, as `Schema`'s own display spans
@@ -95,7 +121,7 @@ impl DisplayAs for IcebergCommitSink {
                     .map(|field| field.to_string().trim_end().to_string())
                     .collect::<Vec<_>>()
                     .join(", ");
-                write!(f, "IcebergCommitSink(table={table}, schema=[{fields}])")
+                write!(f, ", schema=[{fields}])")
             }
         }
     }
@@ -160,22 +186,65 @@ impl DataSink for IcebergCommitSink {
             }
         }
 
-        // An insert that wrote no files commits nothing.
-        if data_files.is_empty() {
+        let replaced_files = if self.overwrite {
+            live_data_files(&self.table).await?
+        } else {
+            vec![]
+        };
+        // Nothing to add or remove, so there is nothing to commit.
+        if data_files.is_empty() && replaced_files.is_empty() {
             return Ok(0);
         }
 
         let tx = Transaction::new(&self.table);
-        tx.fast_append()
-            .add_data_files(data_files)
-            .apply(tx)
-            .map_err(to_datafusion_error)?
+        let tx = if self.overwrite {
+            tx.overwrite()
+                .add_data_files(data_files)
+                .delete_data_files(replaced_files)
+                .require_snapshot(self.table.metadata().current_snapshot_id())
+                .apply(tx)
+        } else {
+            tx.fast_append().add_data_files(data_files).apply(tx)
+        };
+        tx.map_err(to_datafusion_error)?
             .commit(self.catalog.as_ref())
             .await
             .map_err(to_datafusion_error)?;
 
         Ok(total_record_count)
     }
+}
+
+/// The data files in the current snapshot of `table`.
+async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
+    let Some(snapshot) = table.metadata().current_snapshot() else {
+        return Ok(vec![]);
+    };
+    let manifest_list = table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .map_err(to_datafusion_error)?;
+    let manifests: Vec<ManifestFile> = manifest_list
+        .entries()
+        .iter()
+        .filter(|manifest| manifest.content == ManifestContentType::Data)
+        .cloned()
+        .collect();
+    let files: Vec<Vec<DataFile>> = stream::iter(manifests.into_iter().map(|manifest| {
+        let reader = table.manifest_reader();
+        async move {
+            let manifest = reader.read(&manifest).await.map_err(to_datafusion_error)?;
+            let live = manifest.entries().iter().filter(|entry| entry.is_alive());
+            Ok::<_, DataFusionError>(
+                live.map(|entry| entry.data_file().clone()).collect(),
+            )
+        }
+    }))
+    .buffered(MANIFEST_READ_CONCURRENCY)
+    .try_collect()
+    .await?;
+    Ok(files.into_iter().flatten().collect())
 }
 
 #[cfg(test)]

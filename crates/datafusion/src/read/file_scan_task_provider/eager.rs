@@ -25,6 +25,7 @@ use iceberg::scan::FileScanTask;
 use std::collections::BTreeSet;
 use std::fmt::Formatter;
 use std::sync::Arc;
+use uuid::Uuid;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
 
@@ -36,6 +37,7 @@ use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
+    current_snapshot_of: Option<(Uuid, Option<i64>)>,
 }
 
 impl EagerFileScanTaskProvider {
@@ -50,7 +52,22 @@ impl EagerFileScanTaskProvider {
                 "An Iceberg task provider requires at least one file group"
             );
         }
-        Ok(Self { file_scan_tasks })
+        Ok(Self {
+            file_scan_tasks,
+            current_snapshot_of: None,
+        })
+    }
+
+    pub(crate) fn with_current_snapshot_of(
+        mut self,
+        current_snapshot_of: Option<(Uuid, Option<i64>)>,
+    ) -> Self {
+        self.current_snapshot_of = current_snapshot_of;
+        self
+    }
+
+    pub(crate) fn current_snapshot_of(&self) -> Option<(Uuid, Option<i64>)> {
+        self.current_snapshot_of
     }
 
     /// All file tasks, in partition order and then group order.

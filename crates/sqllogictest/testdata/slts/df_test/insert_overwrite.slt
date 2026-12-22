@@ -1,0 +1,73 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+statement ok
+CREATE TABLE default.default.overwrite_target (id INT NOT NULL, name STRING)
+
+query I
+INSERT INTO default.default.overwrite_target VALUES (1, 'Alice'), (2, 'Bob')
+----
+2
+
+# Replace every row
+query I
+INSERT OVERWRITE default.default.overwrite_target VALUES (3, 'Charlie')
+----
+1
+
+query IT rowsort
+SELECT * FROM default.default.overwrite_target
+----
+3 Charlie
+
+# Replace the table with its own rows
+query I
+INSERT OVERWRITE default.default.overwrite_target SELECT id + 1, name FROM default.default.overwrite_target
+----
+1
+
+query IT rowsort
+SELECT * FROM default.default.overwrite_target
+----
+4 Charlie
+
+# An empty source empties the table
+query I
+INSERT OVERWRITE default.default.overwrite_target SELECT * FROM (VALUES (1, 'Nobody')) AS t(id, name) WHERE false
+----
+0
+
+query I
+SELECT COUNT(*) FROM default.default.overwrite_target
+----
+0
+
+# Partitions the new rows don't touch are replaced too
+query I
+INSERT INTO default.default.test_partitioned_table VALUES (1, 'books', 'novel'), (2, 'toys', 'robot')
+----
+2
+
+query I
+INSERT OVERWRITE default.default.test_partitioned_table VALUES (3, 'books', 'atlas')
+----
+1
+
+query ITT rowsort
+SELECT * FROM default.default.test_partitioned_table
+----
+3 books atlas
