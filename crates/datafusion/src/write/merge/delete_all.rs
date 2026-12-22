@@ -34,8 +34,8 @@ use iceberg::transaction::{ApplyTransactionAction, Transaction};
 use crate::to_datafusion_error;
 use crate::write::commit::{live_data_files, live_deletion_vector_sizes};
 
-/// Plans the removal of every data file in the current snapshot of `table`, which must have
-/// no delete files but deletion vectors, as the rows are counted from metadata.
+/// `table` must have no delete files but deletion vectors, as the rows are counted from
+/// metadata.
 pub(crate) fn plan_delete_all(
     table: Table,
     catalog: Arc<dyn Catalog>,
@@ -88,7 +88,7 @@ impl DataSink for DeleteAllSink {
             return Ok(0);
         }
         let snapshot_id = self.table.metadata().current_snapshot_id();
-        let tx = Transaction::new(&self.table).require_default_partition_spec();
+        let tx = Transaction::new(&self.table);
         tx.overwrite()
             .delete_data_files(files)
             .require_snapshot(snapshot_id)

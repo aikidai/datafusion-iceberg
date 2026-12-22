@@ -89,17 +89,12 @@ impl RowOp {
     }
 }
 
-/// The type of the `_file` column. Rows share the text of their path.
 pub(crate) const FILE_TYPE: DataType = DataType::Utf8View;
 
-/// How a statement changes rows of existing data files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RowChanges {
-    /// It only inserts rows.
     None,
-    /// Data files with changed rows are rewritten.
     CopyOnWrite,
-    /// Changed rows are marked as deleted, and their new versions written to new files.
     MergeOnRead,
 }
 
@@ -400,7 +395,6 @@ struct TargetFile {
     changed: bool,
     /// The rows before the first change.
     unwritten: Vec<RecordBatch>,
-    /// The changed rows, if the file isn't rewritten.
     deleted: Vec<i64>,
 }
 
@@ -408,10 +402,8 @@ struct MergeTask<B: IcebergWriterBuilder> {
     writer: RowWriter<B>,
     merge_on_read: bool,
     buffer_memory: MemoryReservation,
-    /// For the positions of deleted rows, which are kept until the end.
     positions_memory: MemoryReservation,
     file: Option<TargetFile>,
-    /// Each file with changed rows and, unless it was rewritten, their positions.
     changed: Vec<(String, Option<Vec<i64>>)>,
     affected_rows: u64,
 }
@@ -541,7 +533,10 @@ impl<B: IcebergWriterBuilder> MergeTask<B> {
         affected[0] = self.affected_rows;
         let mut files = StringBuilder::new();
         files.append_null();
-        let mut positions = LargeListBuilder::new(Int64Builder::new());
+        let deleted = self.changed.iter().filter_map(|(_, rows)| rows.as_ref());
+        let deleted = deleted.map(Vec::len).sum();
+        self.positions_memory.try_grow(deleted * size_of::<i64>())?;
+        let mut positions = LargeListBuilder::new(Int64Builder::with_capacity(deleted));
         positions.append_null();
         for (path, deleted) in self.changed {
             files.append_value(path);

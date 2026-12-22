@@ -21,11 +21,12 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::array::AsArray;
+use datafusion::arrow::array::{Array, AsArray, Int64Array};
 use datafusion::arrow::datatypes::{Int64Type, SchemaRef as ArrowSchemaRef, UInt64Type};
 use datafusion::common::{internal_datafusion_err, internal_err};
 use datafusion::datasource::sink::DataSink;
 use datafusion::error::Result;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use futures::TryStreamExt;
@@ -47,15 +48,8 @@ use crate::write::exec::DATA_FILES_COL_NAME;
 
 /// Commits what an [`IcebergMergeWriteExec`] wrote, in one snapshot.
 ///
-/// A [`Transaction::overwrite`] adds the new data files and removes the rewritten ones. In
-/// merge-on-read mode, a [`Transaction::row_delta`] adds the new data files and the
-/// deletion vectors for the changed rows instead, unless every file with changed rows has
-/// no others left. Those are removed too.
-///
-/// The commit fails with [`CommitErrorKind::StaleSnapshot`] if the table's current snapshot
-/// is no longer the one the statement was planned on. A row that another writer added since
-/// then could match too, so the statement must run again. A statement that changes no rows
-/// commits nothing.
+/// Fails with [`CommitErrorKind::StaleSnapshot`] if the table has a newer snapshot than the
+/// planned one, as rows added since then could match too.
 ///
 /// [`CommitErrorKind::StaleSnapshot`]: iceberg::CommitErrorKind::StaleSnapshot
 ///
@@ -91,11 +85,9 @@ impl DisplayAs for IcebergMergeSink {
 }
 
 impl IcebergMergeSink {
-    /// Whether one of `files` keeps rows once those in `deleted` are gone. False if
-    /// `deleted` is empty.
     async fn leaves_rows_in_files(
         &self,
-        deleted: &HashMap<String, Vec<u64>>,
+        deleted: &HashMap<String, Int64Array>,
         files: &[DataFile],
     ) -> Result<bool> {
         if deleted.is_empty() {
@@ -120,11 +112,13 @@ impl DataSink for IcebergMergeSink {
     async fn write_all(
         &self,
         mut data: SendableRecordBatchStream,
-        _context: &Arc<TaskContext>,
+        context: &Arc<TaskContext>,
     ) -> Result<u64> {
         let mut added: Vec<DataFile> = vec![];
         let mut rewritten: HashSet<String> = HashSet::new();
-        let mut deleted: HashMap<String, Vec<u64>> = HashMap::new();
+        let mut deleted: HashMap<String, Int64Array> = HashMap::new();
+        let deleted_memory =
+            MemoryConsumer::new("IcebergMergeSink").register(context.memory_pool());
         let mut affected_rows = 0;
         while let Some(batch) = data.try_next().await? {
             let column = |name: &str| {
@@ -138,6 +132,7 @@ impl DataSink for IcebergMergeSink {
             }
             let paths = column(CHANGED_FILE_COL_NAME)?.as_string::<i32>();
             let positions = column(DELETED_POSITIONS_COL_NAME)?.as_list::<i64>();
+            deleted_memory.try_grow(positions.get_array_memory_size())?;
             for (path, positions) in paths.iter().zip(positions.iter()) {
                 let Some(path) = path else {
                     continue;
@@ -145,8 +140,7 @@ impl DataSink for IcebergMergeSink {
                 let is_new = match positions {
                     None => rewritten.insert(path.to_string()),
                     Some(rows) => {
-                        let rows = rows.as_primitive::<Int64Type>().values();
-                        let rows = rows.iter().map(|row| row.cast_unsigned()).collect();
+                        let rows = rows.as_primitive::<Int64Type>().clone();
                         deleted.insert(path.to_string(), rows).is_none()
                     }
                 };
@@ -187,7 +181,7 @@ impl DataSink for IcebergMergeSink {
         let tx = if self.leaves_rows_in_files(&deleted, &changed_files).await? {
             let mut vectors = DeletionVectorWriter::new(&self.table);
             for (path, rows) in deleted {
-                vectors.delete(path, rows);
+                vectors.delete(path, rows.values().iter().map(|row| row.cast_unsigned()));
             }
             let vectors = vectors.close().await.map_err(to_datafusion_error)?;
             tx.row_delta()

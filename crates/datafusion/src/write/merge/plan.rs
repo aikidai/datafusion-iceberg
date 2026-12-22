@@ -61,23 +61,19 @@ const SOURCE: &str = "__merge_source";
 const SOURCE_PRESENT: &str = "__present";
 const CLAUSE: &str = "__merge_clause";
 
-/// The parts of a `MERGE INTO`, as DataFusion hands them to
-/// [`TableProvider::merge_into`], or an `UPDATE` or `DELETE` as a merge without a source.
+/// An `UPDATE` or `DELETE` is a merge with one clause and no source.
 pub(crate) struct Merge {
-    /// The source and the `ON` condition. Without a source, there is one clause, and it
-    /// applies to all target rows.
+    /// With the `ON` condition.
     pub source: Option<(Arc<dyn ExecutionPlan>, Expr)>,
     /// The target's columns followed by the source's.
     pub schema: Arc<DFSchema>,
     pub clauses: Vec<MergeIntoClause>,
     /// Values for the columns an `INSERT` leaves out, by column name.
     pub column_defaults: HashMap<String, Expr>,
-    /// The table property that selects how rows are changed.
     pub mode_property: &'static str,
 }
 
 impl Merge {
-    /// The only clause of an `UPDATE` or `DELETE`.
     fn single_clause(&self) -> Option<&MergeIntoClause> {
         self.clauses.first().filter(|_| self.source.is_none())
     }
@@ -96,14 +92,6 @@ impl Merge {
 ///  → CoalescePartitionsExec
 ///  → DataSinkExec              with an `IcebergMergeSink`: one transaction
 /// ```
-///
-/// To rewrite files, the join keeps every target row, because the unchanged rows of a
-/// rewritten file are written again. In merge-on-read mode it keeps only the rows that a
-/// clause can apply to. A merge that only inserts rewrites no files, so it uses an
-/// anti join that reads just the target columns in the `ON` condition.
-///
-/// An `UPDATE` or `DELETE` has no join. Its condition selects the files to read and, in
-/// merge-on-read mode, the rows.
 pub(crate) async fn plan_merge(
     state: &dyn Session,
     table: Table,
@@ -128,8 +116,6 @@ pub(crate) async fn plan_merge(
     )))
 }
 
-/// Reads the table property `mode`. Without deletion vectors, tables below format version 3
-/// are always changed copy-on-write.
 fn row_changes(table: &Table, mode: &str) -> Result<RowChanges> {
     let metadata = table.metadata();
     let value = metadata.properties().get(mode).map(String::as_str);
@@ -378,8 +364,7 @@ fn logical_plan(
         .build()
 }
 
-/// Joins `target` to `source`, keeping the rows that a clause can apply to and those of
-/// rewritten files.
+/// Keeps the rows that a clause can apply to, and all rows of rewritten files.
 fn join(
     target: LogicalPlanBuilder,
     source: &Arc<dyn ExecutionPlan>,
@@ -451,7 +436,6 @@ impl Resolver<'_> {
             .map(|transformed| transformed.data)
     }
 
-    /// The index of the first clause of a kind in `applies` whose condition holds, or null.
     fn first_clause(
         &self,
         clauses: &[MergeIntoClause],
@@ -487,7 +471,6 @@ impl Resolver<'_> {
         })
     }
 
-    /// The index of the clause that applies to a joined row, or null.
     fn clause(&self, clauses: &[MergeIntoClause], insert_only: bool) -> Result<Expr> {
         let first = |applies: fn(MergeIntoClauseKind) -> bool| {
             self.first_clause(clauses, applies)
