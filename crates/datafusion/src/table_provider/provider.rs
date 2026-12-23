@@ -24,7 +24,9 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::utils::project_schema;
-use datafusion::common::{DFSchemaRef, ToDFSchema, exec_datafusion_err, not_impl_err};
+use datafusion::common::{
+    DFSchemaRef, ScalarValue, ToDFSchema, exec_datafusion_err, not_impl_err,
+};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -47,11 +49,12 @@ use crate::read::{
 };
 use crate::table_provider::column_defaults::column_defaults;
 use crate::write::commit::{
-    IcebergCommitSink, check_one_partition_spec, has_delete_files,
+    IcebergCommitSink, check_older_files, check_one_partition_spec, has_delete_files,
 };
 use crate::write::exec::IcebergWriteExec;
 use crate::write::merge::delete_all::plan_delete_all;
 use crate::write::merge::plan::{Merge, plan_merge};
+use crate::write::overwrite::{Overwrite, PartitionValues};
 use crate::write::project::project_with_partition;
 use crate::{IcebergDataFusionConfig, OverwriteMode, to_datafusion_error};
 
@@ -175,6 +178,58 @@ impl IcebergTableProvider {
                 Ok((table.clone(), *snapshot_id))
             }
         }
+    }
+
+    /// Appends the rows of `input`, or replaces rows with them. `values` are those of the
+    /// `PARTITION` clause, which `input` already holds.
+    pub(crate) async fn insert(
+        &self,
+        state: &dyn Session,
+        input: Arc<dyn ExecutionPlan>,
+        insert_op: InsertOp,
+        values: &[(String, ScalarValue)],
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let is_overwrite = match insert_op {
+            InsertOp::Append if values.is_empty() => false,
+            InsertOp::Overwrite => true,
+            InsertOp::Append | InsertOp::Replace => {
+                return not_impl_err!(
+                    "IcebergTableProvider supports only append and overwrite \
+                     inserts, got {insert_op}"
+                );
+            }
+        };
+
+        let (catalog, table) = self.resolve_for_write().await?;
+        let overwrite = if is_overwrite {
+            check_reads_current_snapshot(&input, &table)?;
+            let config = IcebergDataFusionConfig::from_config_or_default(state.config());
+            Some(match config.write.overwrite_mode {
+                OverwriteMode::Static => {
+                    let values = PartitionValues::try_new(&table, values)?;
+                    check_older_files(&table, &values).await?;
+                    Overwrite::Static(values)
+                }
+                OverwriteMode::Dynamic => {
+                    check_one_partition_spec(&table).await?;
+                    Overwrite::Dynamic
+                }
+            })
+        } else {
+            None
+        };
+
+        let input = project_with_partition(input, &table)?;
+        let write_plan = Arc::new(IcebergWriteExec::try_new(table.clone(), input)?);
+
+        // Merge the outputs of write_plan into one so we can commit all files together
+        let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));
+
+        Ok(Arc::new(DataSinkExec::new(
+            coalesce_partitions,
+            Arc::new(IcebergCommitSink::new(table, catalog).with_overwrite(overwrite)),
+            None,
+        )))
     }
 
     pub(crate) async fn change_rows(
@@ -303,40 +358,7 @@ impl TableProvider for IcebergTableProvider {
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let overwrite = match insert_op {
-            InsertOp::Append => None,
-            InsertOp::Overwrite => {
-                let config =
-                    IcebergDataFusionConfig::from_config_or_default(state.config());
-                Some(config.write.overwrite_mode)
-            }
-            InsertOp::Replace => {
-                return not_impl_err!(
-                    "IcebergTableProvider supports only append and overwrite \
-                     inserts, got {insert_op}"
-                );
-            }
-        };
-
-        let (catalog, table) = self.resolve_for_write().await?;
-        if overwrite.is_some() {
-            check_reads_current_snapshot(&input, &table)?;
-        }
-        if overwrite == Some(OverwriteMode::Dynamic) {
-            check_one_partition_spec(&table).await?;
-        }
-
-        let input = project_with_partition(input, &table)?;
-        let write_plan = Arc::new(IcebergWriteExec::try_new(table.clone(), input)?);
-
-        // Merge the outputs of write_plan into one so we can commit all files together
-        let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));
-
-        Ok(Arc::new(DataSinkExec::new(
-            coalesce_partitions,
-            Arc::new(IcebergCommitSink::new(table, catalog).with_overwrite(overwrite)),
-            None,
-        )))
+        self.insert(state, input, insert_op, &[]).await
     }
 
     async fn merge_into(

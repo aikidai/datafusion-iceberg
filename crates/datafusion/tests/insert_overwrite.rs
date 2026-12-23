@@ -36,9 +36,9 @@ use iceberg::spec::{
 use iceberg::table::Table;
 use iceberg::{CommitErrorKind, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 use iceberg_datafusion::sql::create_logical_plan;
-use iceberg_datafusion::write::IcebergCommitSink;
+use iceberg_datafusion::write::{IcebergCommitSink, Overwrite};
 use iceberg_datafusion::{
-    IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider, OverwriteMode,
+    IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
     from_datafusion_error,
 };
 use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable};
@@ -162,7 +162,7 @@ async fn replaces_every_partition() -> Result<(), Box<dyn Error>> {
         &format!("INSERT OVERWRITE {TABLE} VALUES (10, 1), (11, 9)"),
     )
     .await?;
-    insta::assert_snapshot!(displayable(plan.as_ref()).indent(false).to_string().lines().next().unwrap(), @"DataSinkExec: sink=IcebergCommitSink(table=ns.t, overwrite=full)");
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(false).to_string().lines().next().unwrap(), @"DataSinkExec: sink=IcebergCommitSink(table=ns.t, overwrite=static, replaces=[all rows])");
     let count = collect(plan, ctx.task_ctx()).await?;
     insta::assert_snapshot!(pretty_format_batches(&count)?, @r"
     +-------+
@@ -489,8 +489,8 @@ async fn dynamic_replaces_the_partitions_it_writes() -> Result<(), Box<dyn Error
         &format!("INSERT OVERWRITE {TABLE} VALUES (10, 1), (11, 9)"),
     )
     .await?;
-    query(&ctx, "SET iceberg.write.overwrite_mode = 'full'").await?;
-    insta::assert_snapshot!(displayable(plan.as_ref()).indent(false).to_string().lines().next().unwrap(), @"DataSinkExec: sink=IcebergCommitSink(table=ns.t, overwrite=dynamic)");
+    query(&ctx, "SET iceberg.write.overwrite_mode = 'static'").await?;
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(false).to_string().lines().next().unwrap(), @"DataSinkExec: sink=IcebergCommitSink(table=ns.t, overwrite=dynamic, replaces=[partitions that receive rows])");
     collect(plan, ctx.task_ctx()).await?;
     insta::assert_snapshot!(rows(&ctx).await?, @r"
     +----+-----+
@@ -581,20 +581,20 @@ async fn dynamic_refuses_files_of_another_partition_spec() -> Result<(), Box<dyn
     // The sink checks too, for plans that weren't built by `insert_into`.
     let insert = plan(&ctx, &format!("INSERT INTO {TABLE} VALUES (2, 3)")).await?;
     let sink = IcebergCommitSink::new(reload(&table).await?, fixtures.catalog())
-        .with_overwrite(Some(OverwriteMode::Dynamic));
+        .with_overwrite(Some(Overwrite::Dynamic));
     let write = Arc::clone(insert.children()[0]);
     let rebuilt = Arc::new(DataSinkExec::new(write, Arc::new(sink), None));
     let error = collect(rebuilt, ctx.task_ctx()).await.unwrap_err();
     assert!(error.to_string().contains("older partition layout"));
 
     let error = plan(&ctx, &overwrite).await.unwrap_err();
-    insta::assert_snapshot!(error, @"Execution error: Table ns.t still has data files from an older partition layout, so a dynamic overwrite can't tell which of them to replace; rewrite them with the current layout or replace the whole table");
+    insta::assert_snapshot!(error, @"This feature is not implemented: Table ns.t still has data files from an older partition layout, so a dynamic overwrite can't tell which of them to replace; rewrite them with the current layout or replace the whole table");
     assert_eq!(
         reload(&table).await?.metadata_location(),
         table.table().metadata_location()
     );
 
-    query(&ctx, "SET iceberg.write.overwrite_mode = 'full'").await?;
+    query(&ctx, "SET iceberg.write.overwrite_mode = 'static'").await?;
     query(
         &ctx,
         &format!("INSERT OVERWRITE {TABLE} SELECT * FROM {TABLE}"),

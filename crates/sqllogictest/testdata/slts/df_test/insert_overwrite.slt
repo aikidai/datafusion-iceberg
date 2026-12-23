@@ -93,5 +93,41 @@ SELECT * FROM default.default.test_partitioned_table
 5 food bread
 6 toys ball
 
-statement error expected 'full' or 'dynamic'
+statement error expected 'static' or 'dynamic'
 SET iceberg.write.overwrite_mode = 'partitions'
+
+# PARTITION also works in dynamic mode
+query I
+INSERT OVERWRITE default.default.test_partitioned_table PARTITION (category = 'food') SELECT 7, 'rice' WHERE false
+----
+0
+
+statement ok
+SET iceberg.write.overwrite_mode = 'static'
+
+# PARTITION replaces only the rows with its value
+query I
+INSERT OVERWRITE default.default.test_partitioned_table PARTITION (category = 'toys') (value, id) SELECT 'drum', 8
+----
+1
+
+query ITT rowsort
+SELECT * FROM default.default.test_partitioned_table
+----
+3 books atlas
+5 food bread
+8 toys drum
+
+query I
+INSERT OVERWRITE default.default.test_partitioned_table PARTITION (category = 'food') SELECT 7, 'rice' WHERE false
+----
+0
+
+query ITT rowsort
+SELECT * FROM default.default.test_partitioned_table
+----
+3 books atlas
+8 toys drum
+
+statement error isn't partitioned by id
+INSERT OVERWRITE default.default.test_partitioned_table PARTITION (id = 8) SELECT 'toys', 'kite'

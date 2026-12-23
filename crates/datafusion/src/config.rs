@@ -68,8 +68,8 @@ extensions_options! {
 config_namespace! {
     /// Options for Iceberg writes, under `iceberg.write`.
     pub struct IcebergWriteConfig {
-        /// What `INSERT OVERWRITE` replaces: `full` for the whole table, `dynamic` for
-        /// only the partitions that receive rows. Read when the insert is planned.
+        /// What `INSERT OVERWRITE` replaces: `static` for the whole table or what its
+        /// `PARTITION` clause matches, `dynamic` for the partitions that receive rows.
         pub overwrite_mode: OverwriteMode, default = OverwriteMode::default()
     }
 }
@@ -77,9 +77,9 @@ config_namespace! {
 /// What an `INSERT OVERWRITE` replaces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverwriteMode {
-    /// Every row of the table.
+    /// The rows with the values in the `PARTITION` clause, or every row without any.
     #[default]
-    Full,
+    Static,
     /// The partitions that receive rows. An insert without rows changes nothing.
     Dynamic,
 }
@@ -87,18 +87,18 @@ pub enum OverwriteMode {
 impl fmt::Display for OverwriteMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Full => "full",
+            Self::Static => "static",
             Self::Dynamic => "dynamic",
         })
     }
 }
 
 config_field!(OverwriteMode, value => match value.to_ascii_lowercase().as_str() {
-    "full" => OverwriteMode::Full,
+    "static" => OverwriteMode::Static,
     "dynamic" => OverwriteMode::Dynamic,
     _ => {
         return Err(config_datafusion_err!(
-            "Invalid Iceberg overwrite mode '{value}', expected 'full' or 'dynamic'"
+            "Invalid Iceberg overwrite mode '{value}', expected 'static' or 'dynamic'"
         ));
     }
 });
@@ -294,14 +294,14 @@ mod tests {
             let iceberg = options.extensions.get::<IcebergDataFusionConfig>().unwrap();
             iceberg.write.overwrite_mode
         };
-        assert_eq!(mode(&options), OverwriteMode::Full);
+        assert_eq!(mode(&options), OverwriteMode::Static);
         options.set("iceberg.write.overwrite_mode", "Dynamic")?;
         assert_eq!(mode(&options), OverwriteMode::Dynamic);
-        for value in ["", "partitions", "true"] {
+        for value in ["", "full", "partitions", "true"] {
             let error = options
                 .set("iceberg.write.overwrite_mode", value)
                 .unwrap_err();
-            assert!(error.to_string().contains("expected 'full' or 'dynamic'"));
+            assert!(error.to_string().contains("expected 'static' or 'dynamic'"));
             assert_eq!(mode(&options), OverwriteMode::Dynamic);
         }
         Ok(())

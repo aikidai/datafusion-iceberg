@@ -26,6 +26,7 @@ mod limit_pushdown;
 mod merge_into;
 mod metadata_tables;
 mod page_index;
+mod partition_clause;
 #[cfg(feature = "proto")]
 mod physical_codec;
 mod plan_nodes;
