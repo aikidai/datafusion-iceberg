@@ -24,7 +24,7 @@ pub mod codec;
 mod config;
 pub use config::{
     DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergExecutionConfig,
-    IcebergParquetConfig,
+    IcebergParquetConfig, IcebergWriteConfig, OverwriteMode,
 };
 
 mod error;
@@ -32,8 +32,11 @@ pub use error::*;
 
 pub mod metadata;
 pub mod read;
+#[cfg(feature = "sql")]
+pub mod sql;
 pub mod table_provider;
 pub use table_provider::{
     IcebergTableProvider, IcebergTableProviderFactory, IcebergTableSource,
+    prepare_row_changes,
 };
 pub mod write;

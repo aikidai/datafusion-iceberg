@@ -15,13 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::array::AsArray;
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use datafusion::common::{exec_datafusion_err, exec_err};
+use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::datasource::sink::DataSink;
 use datafusion::error::{DataFusionError, Result};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -29,13 +30,15 @@ use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::Catalog;
 use iceberg::spec::{
-    DataFile, ManifestContentType, ManifestFile, read_data_files_from_avro,
+    DataFile, DataFileFormat, Literal, ManifestContentType, ManifestFile, Struct,
+    StructType, read_data_files_from_avro,
 };
 use iceberg::table::Table;
 use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
 use super::IcebergWriteExec;
 use super::exec::DATA_FILES_COL_NAME;
+use super::overwrite::{MatchingRows, Overwrite, PartitionValues, promote};
 use crate::to_datafusion_error;
 
 /// How many manifests to read at once when listing the files to replace.
@@ -43,7 +46,7 @@ const MANIFEST_READ_CONCURRENCY: usize = 16;
 
 /// Commits the data files an [`IcebergWriteExec`] wrote, in one
 /// [`Transaction::fast_append`], or in one [`Transaction::overwrite`] that also
-/// removes the table's existing data files, see [`Self::with_overwrite`].
+/// removes existing data files, see [`Self::with_overwrite`].
 ///
 /// Run it in a [`DataSinkExec`] over the write. The `DataSinkExec` outputs one
 /// row holding the number of rows committed. It reads only partition 0 of its
@@ -57,7 +60,7 @@ const MANIFEST_READ_CONCURRENCY: usize = 16;
 pub struct IcebergCommitSink {
     table: Table,
     catalog: Arc<dyn Catalog>,
-    overwrite: bool,
+    overwrite: Option<Overwrite>,
     schema: ArrowSchemaRef,
 }
 
@@ -67,24 +70,24 @@ impl IcebergCommitSink {
         Self {
             table,
             catalog,
-            overwrite: false,
+            overwrite: None,
             schema: IcebergWriteExec::make_result_schema(),
         }
     }
 
-    /// Whether the commit replaces the table's rows instead of adding to them.
+    /// Which rows the commit replaces, or `None` to only add rows.
     ///
-    /// An overwrite removes every data file in the current snapshot of the table
-    /// passed to [`Self::new`]. The commit fails if another snapshot is current by
-    /// then.
-    pub fn with_overwrite(mut self, overwrite: bool) -> Self {
+    /// An overwrite removes data files from the current snapshot of the table passed
+    /// to [`Self::new`]. The commit fails if another snapshot is current by then, or if
+    /// a file may hold rows to replace and others.
+    pub fn with_overwrite(mut self, overwrite: Option<Overwrite>) -> Self {
         self.overwrite = overwrite;
         self
     }
 
-    /// Whether the commit replaces the table's rows.
-    pub fn overwrite(&self) -> bool {
-        self.overwrite
+    /// Which rows the commit replaces, or `None` if it only adds rows.
+    pub fn overwrite(&self) -> Option<&Overwrite> {
+        self.overwrite.as_ref()
     }
 
     /// The catalog this sink commits through.
@@ -101,8 +104,8 @@ impl IcebergCommitSink {
 impl DisplayAs for IcebergCommitSink {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut Formatter) -> std::fmt::Result {
         write!(f, "IcebergCommitSink(table={}", self.table.identifier())?;
-        if self.overwrite {
-            write!(f, ", overwrite=true")?;
+        if let Some(overwrite) = &self.overwrite {
+            write!(f, ", {overwrite}")?;
         }
         match t {
             DisplayFormatType::Default | DisplayFormatType::TreeRender => {
@@ -168,18 +171,24 @@ impl DataSink for IcebergCommitSink {
             }
         }
 
-        let replaced_files = if self.overwrite {
-            live_data_files(&self.table).await?
-        } else {
-            vec![]
+        let replaced_files = match &self.overwrite {
+            None => vec![],
+            Some(Overwrite::Static(values)) => {
+                check_added_files(&self.table, values, &data_files)?;
+                files_with(&self.table, values, |_| true).await?
+            }
+            Some(Overwrite::Dynamic) if data_files.is_empty() => vec![],
+            Some(Overwrite::Dynamic) => {
+                files_in_partitions_of(&self.table, &data_files).await?
+            }
         };
         // Nothing to add or remove, so there is nothing to commit.
         if data_files.is_empty() && replaced_files.is_empty() {
             return Ok(0);
         }
 
-        let tx = Transaction::new(&self.table);
-        let tx = if self.overwrite {
+        let tx = Transaction::new(&self.table).require_default_partition_spec();
+        let tx = if self.overwrite.is_some() {
             tx.overwrite()
                 .add_data_files(data_files)
                 .delete_data_files(replaced_files)
@@ -216,8 +225,174 @@ pub(crate) fn decode_data_files(
     .map_err(to_datafusion_error)
 }
 
+/// Fails if the current snapshot of `table` has a data file with another partition spec
+/// than the default, whose partition can't be compared with those of new files.
+pub(crate) async fn check_one_partition_spec(table: &Table) -> Result<()> {
+    let default = table.metadata().default_partition_spec_id();
+    let others = |manifest: &ManifestFile| {
+        manifest.partition_spec_id != default
+            && (manifest.has_added_files() || manifest.has_existing_files())
+    };
+    let files = live_files_in(table, ManifestContentType::Data, others).await?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    not_impl_err!(
+        "Table {} still has data files from an older partition layout, so a dynamic \
+         overwrite can't tell which of them to replace; rewrite them with the current \
+         layout or replace the whole table",
+        table.identifier()
+    )
+}
+
+/// Fails if a data file with another partition spec than the default may hold rows with
+/// `values` and others.
+pub(crate) async fn check_older_files(
+    table: &Table,
+    values: &PartitionValues,
+) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    let default = table.metadata().default_partition_spec_id();
+    files_with(table, values, |manifest| {
+        manifest.partition_spec_id != default
+    })
+    .await?;
+    Ok(())
+}
+
+/// The data files in the current snapshot of `table` that hold rows with `values`, from the
+/// manifests `include` accepts. Fails if one may also hold other rows.
+async fn files_with(
+    table: &Table,
+    values: &PartitionValues,
+    include: impl Fn(&ManifestFile) -> bool,
+) -> Result<Vec<DataFile>> {
+    let mut matching = vec![];
+    for file in live_files_in(table, ManifestContentType::Data, include).await? {
+        match values.matching_rows(&file, table.metadata()) {
+            MatchingRows::All => matching.push(file),
+            MatchingRows::None => {}
+            MatchingRows::Unknown => {
+                return not_impl_err!(
+                    "Data file {} of table {} is from an older partition layout and may \
+                     hold both rows with {values} and others, so nothing was replaced. \
+                     Rewrite the older files with the current layout, or replace the \
+                     whole table",
+                    file.file_path(),
+                    table.identifier()
+                );
+            }
+        }
+    }
+    Ok(matching)
+}
+
+fn check_added_files(
+    table: &Table,
+    values: &PartitionValues,
+    added: &[DataFile],
+) -> Result<()> {
+    let all_match = added
+        .iter()
+        .all(|file| values.matching_rows(file, table.metadata()) == MatchingRows::All);
+    if all_match {
+        return Ok(());
+    }
+    exec_err!(
+        "The new rows of {} don't all have {values}, so nothing was replaced",
+        table.identifier()
+    )
+}
+
+/// The data files in the current snapshot of `table` that share a partition with one of
+/// `added`, which have the default partition spec.
+async fn files_in_partitions_of(
+    table: &Table,
+    added: &[DataFile],
+) -> Result<Vec<DataFile>> {
+    check_one_partition_spec(table).await?;
+    let live = live_data_files(table).await?;
+    let partition_type = table.metadata().default_partition_type();
+    let partitions = added
+        .iter()
+        .map(|file| current_partition(file, partition_type))
+        .collect::<Result<HashSet<_>>>()?;
+    let mut replaced = vec![];
+    for file in live {
+        if partitions.contains(&current_partition(&file, partition_type)?) {
+            replaced.push(file);
+        }
+    }
+    Ok(replaced)
+}
+
+/// The partition of `file` in the types of `partition_type`. Manifests keep the types
+/// that the source columns had when they were written.
+fn current_partition(file: &DataFile, partition_type: &StructType) -> Result<Struct> {
+    let values = file.partition().fields();
+    let types = partition_type.fields();
+    let incomparable = || {
+        exec_datafusion_err!(
+            "Can't compare the partition of data file {} with those of the new rows",
+            file.file_path()
+        )
+    };
+    if values.len() != types.len() {
+        return Err(incomparable());
+    }
+    values
+        .iter()
+        .zip(types)
+        .map(|(value, field)| {
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            let (Literal::Primitive(value), Some(current)) =
+                (value, field.field_type.as_primitive_type())
+            else {
+                return Err(incomparable());
+            };
+            let value = promote(value, current).ok_or_else(incomparable)?;
+            Ok(Some(Literal::Primitive(value)))
+        })
+        .collect()
+}
+
 /// The data files in the current snapshot of `table`.
 pub(crate) async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
+    live_files_in(table, ManifestContentType::Data, |_| true).await
+}
+
+/// How many rows each deletion vector in the current snapshot of `table` deletes, by the
+/// path of its data file.
+pub(crate) async fn live_deletion_vector_sizes(
+    table: &Table,
+) -> Result<HashMap<String, u64>> {
+    let files = live_files_in(table, ManifestContentType::Deletes, |_| true).await?;
+    let vectors = files
+        .into_iter()
+        .filter(|file| file.file_format() == DataFileFormat::Puffin);
+    Ok(vectors
+        .filter_map(|file| Some((file.referenced_data_file()?, file.record_count())))
+        .collect())
+}
+
+pub(crate) async fn has_delete_files(table: &Table) -> Result<bool> {
+    let files = live_files_in(table, ManifestContentType::Deletes, |_| true).await?;
+    Ok(files
+        .iter()
+        .any(|file| file.file_format() != DataFileFormat::Puffin))
+}
+
+/// The data or delete files in the current snapshot of `table`, from the manifests
+/// `include` accepts.
+async fn live_files_in(
+    table: &Table,
+    content: ManifestContentType,
+    include: impl Fn(&ManifestFile) -> bool,
+) -> Result<Vec<DataFile>> {
     let Some(snapshot) = table.metadata().current_snapshot() else {
         return Ok(vec![]);
     };
@@ -229,7 +404,7 @@ pub(crate) async fn live_data_files(table: &Table) -> Result<Vec<DataFile>> {
     let manifests: Vec<ManifestFile> = manifest_list
         .entries()
         .iter()
-        .filter(|manifest| manifest.content == ManifestContentType::Data)
+        .filter(|manifest| manifest.content == content && include(manifest))
         .cloned()
         .collect();
     let files: Vec<Vec<DataFile>> = stream::iter(manifests.into_iter().map(|manifest| {

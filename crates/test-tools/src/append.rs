@@ -30,9 +30,9 @@ use datafusion::parquet::file::properties::WriterProperties;
 use iceberg::arrow::{RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::spec::{
     DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH,
-    ManifestListWriter, ManifestWriterBuilder, NullOrder, Operation, Schema, Snapshot,
-    SnapshotSummaryCollector, SortDirection, SortOrder, Summary, TableMetadata,
-    Transform, UNASSIGNED_SEQUENCE_NUMBER,
+    ManifestListWriter, ManifestWriterBuilder, NullOrder, Operation, PartitionKey,
+    Schema, Snapshot, SnapshotSummaryCollector, SortDirection, SortOrder, Summary,
+    TableMetadata, Transform, UNASSIGNED_SEQUENCE_NUMBER,
 };
 use iceberg::writer::base_writer::position_delete_writer::{
     PositionDeleteFileWriterBuilder, position_delete_schema,
@@ -182,20 +182,16 @@ impl<'a> Append<'a> {
 }
 
 impl FixtureTable {
-    /// Commits one shared position-delete file for an unpartitioned V2 table.
-    /// Each pair identifies a zero-based row in a previously appended file.
+    /// Commits one shared position-delete file for a V2 table. Each pair identifies a
+    /// zero-based row in a previously appended file, all of them in one partition.
     pub async fn delete_positions(
         &mut self,
         rows: &[(&DataFile, i64)],
     ) -> Result<DataFile> {
         let table = self.table();
         let metadata = table.metadata();
-        if metadata.format_version() != FormatVersion::V2
-            || !metadata.default_partition_spec().is_unpartitioned()
-        {
-            return not_impl_err!(
-                "fixture position deletes require an unpartitioned V2 table"
-            );
+        if metadata.format_version() != FormatVersion::V2 {
+            return not_impl_err!("fixture position deletes require a V2 table");
         }
         if rows.is_empty()
             || rows
@@ -204,6 +200,18 @@ impl FixtureTable {
         {
             return exec_err!("expected at least one valid position to delete");
         }
+        let partition = rows[0].0.partition().clone();
+        if rows.iter().any(|(file, _)| *file.partition() != partition) {
+            return exec_err!("a delete file covers a single partition");
+        }
+        let spec = metadata.default_partition_spec();
+        let partition_key = (!spec.is_unpartitioned()).then(|| {
+            PartitionKey::new(
+                spec.as_ref().clone(),
+                metadata.current_schema().clone(),
+                partition,
+            )
+        });
         let mut rows: Vec<_> = rows
             .iter()
             .map(|(file, pos)| (file.file_path(), *pos))
@@ -230,7 +238,7 @@ impl FixtureTable {
                     DataFileFormat::Parquet,
                 ),
             ))
-            .build(None)
+            .build(partition_key)
             .await
             .map_err(df_err)?;
         writer.write(batch).await.map_err(df_err)?;
@@ -238,9 +246,14 @@ impl FixtureTable {
         let Ok([delete]) = <[DataFile; 1]>::try_from(files) else {
             return exec_err!("expected one position-delete file");
         };
-        self.commit_files(std::slice::from_ref(&delete), Operation::Delete)
-            .await?;
+        self.add_delete_file(&delete).await?;
         Ok(delete)
+    }
+
+    /// Commits a written position or equality delete file to a V2 table.
+    pub async fn add_delete_file(&mut self, delete: &DataFile) -> Result<()> {
+        self.commit_files(std::slice::from_ref(delete), Operation::Delete)
+            .await
     }
 
     async fn commit_files(

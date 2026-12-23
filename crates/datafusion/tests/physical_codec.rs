@@ -63,6 +63,7 @@ use iceberg_datafusion::read::{
 };
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
+    OverwriteMode,
 };
 use iceberg_datafusion_test_tools::{
     FixtureCatalog, FixtureTable, IcebergTestHarness, create_taxi_table,
@@ -463,7 +464,24 @@ async fn nodes_the_codec_does_not_encode_say_why() -> Result<()> {
         .await?;
     let harness = IcebergTestHarness::builder()
         .with_catalog("iceberg", Arc::new(catalog))
+        .with_session_extension(|mut state| {
+            let mut config = IcebergDataFusionConfig::default();
+            config.write.overwrite_mode = OverwriteMode::Dynamic;
+            state
+                .config()
+                .get_or_insert_default()
+                .options_mut()
+                .extensions
+                .insert(config);
+            state
+        })
         .build()
+        .await?;
+    // Decoding a commit without its overwrite mode would replace the whole table.
+    let overwrite = harness
+        .physical_plan(
+            "INSERT OVERWRITE iceberg.default.taxi SELECT * FROM iceberg.default.taxi",
+        )
         .await?;
     let insert = harness
         .physical_plan(
@@ -478,6 +496,7 @@ async fn nodes_the_codec_does_not_encode_say_why() -> Result<()> {
     let other: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(snapshots.schema()));
     let errors = [
         node(&insert, "DataSinkExec"),
+        node(&overwrite, "DataSinkExec"),
         node(&insert, "IcebergWriteExec"),
         node(&snapshots, "DataSourceExec"),
         &other,
@@ -496,6 +515,7 @@ async fn nodes_the_codec_does_not_encode_say_why() -> Result<()> {
     .collect::<Vec<_>>();
 
     insta::assert_snapshot!(errors.join("\n"), @"
+    DataSinkExec: This feature is not implemented: An Iceberg commit can't be encoded yet
     DataSinkExec: This feature is not implemented: An Iceberg commit can't be encoded yet
     IcebergWriteExec: This feature is not implemented: An Iceberg write can't be encoded yet
     DataSourceExec: This feature is not implemented: An Iceberg metadata table scan can't be encoded yet

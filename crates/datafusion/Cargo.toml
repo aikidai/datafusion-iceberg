@@ -46,6 +46,8 @@ tokio = { workspace = true }
 uuid = { version = "1.18", features = ["v7"] }
 
 [features]
+default = ["sql"]
+sql = ["datafusion/sql"]
 # `IcebergPhysicalCodec`, for engines that send plans to other processes or across FFI.
 proto = ["dep:datafusion-proto", "dep:prost", "dep:rmp-serde"]
 
@@ -58,7 +60,7 @@ harness = false
 
 [dev-dependencies]
 criterion = "0.8"
-datafusion = { workspace = true, features = ["parquet", "sql"] }
+datafusion = { workspace = true, features = ["nested_expressions", "parquet", "sql"] }
 iceberg-datafusion-test-tools = { workspace = true }
 insta = "1"
 parquet = "60"

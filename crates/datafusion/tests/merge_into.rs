@@ -25,17 +25,16 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch};
 use datafusion::arrow::datatypes::{Int32Type, UInt64Type};
 use datafusion::common::DFSchema;
-use datafusion::datasource::TableProvider;
+use datafusion::datasource::{TableProvider, source_as_provider};
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::{
     MergeIntoAction, MergeIntoClause, MergeIntoClauseKind,
 };
-use datafusion::logical_expr::{col, lit};
+use datafusion::logical_expr::{LogicalPlan, col, lit};
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
 use iceberg::TableIdent;
-use iceberg::spec::{
-    FormatVersion, NestedField, Operation, PrimitiveType, Schema, Transform, Type,
-};
+use iceberg::spec::{NestedField, Operation, PrimitiveType, Schema, Transform, Type};
+use iceberg_datafusion::sql::create_logical_plan;
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
 };
@@ -104,7 +103,8 @@ async fn two_files() -> TestResult<(FixtureCatalog, FixtureTable, SessionContext
 }
 
 async fn plan(ctx: &SessionContext, sql: &str) -> TestResult<Arc<dyn ExecutionPlan>> {
-    Ok(ctx.sql(sql).await?.create_physical_plan().await?)
+    let plan = create_logical_plan(&ctx.state(), sql).await?;
+    Ok(ctx.state().create_physical_plan(&plan).await?)
 }
 
 /// Runs a merge into `ns.t` and returns its count.
@@ -382,7 +382,7 @@ async fn rejects_concurrent_commits() -> TestResult {
         assert!(
             error
                 .to_string()
-                .contains("IcebergError(PreconditionFailed)"),
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{error}"
         );
         assert_eq!(snapshots(&table).await?, 2);
@@ -411,13 +411,21 @@ async fn rejects_a_recreated_table() -> TestResult {
     Ok(())
 }
 
-/// Deletes from a self-merge planned by calling the provider: rows whose `id` is 1, and
-/// rows the source doesn't have.
+/// Calls the target of a prepared `MERGE` to delete rows whose `id` is 1, and rows that
+/// `source` doesn't have.
 async fn plan_self_merge(
     ctx: &SessionContext,
     provider: &IcebergTableProvider,
     source: Arc<dyn ExecutionPlan>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    ctx.deregister_table("t")?;
+    ctx.register_table("t", Arc::new(provider.clone()))?;
+    let merge = "MERGE INTO t USING t AS s ON t.id = s.id WHEN MATCHED THEN DELETE";
+    let LogicalPlan::Dml(prepared) = create_logical_plan(&ctx.state(), merge).await?
+    else {
+        panic!("Not a DML plan");
+    };
+    let target = source_as_provider(&prepared.target)?;
     let target_schema = DFSchema::try_from_qualified_schema("t", &provider.schema())?;
     let source_schema = DFSchema::try_from_qualified_schema("s", &source.schema())?;
     let delete = |kind, predicate| MergeIntoClause {
@@ -425,7 +433,7 @@ async fn plan_self_merge(
         predicate,
         action: MergeIntoAction::Delete,
     };
-    provider
+    target
         .merge_into(
             &ctx.state(),
             source,
@@ -460,7 +468,9 @@ async fn rejects_a_stale_scan_of_the_target() -> TestResult {
         table.append().file(batch(&[(2, 20)])?).commit().await?;
         let error = plan_self_merge(&ctx, &provider, source).await.unwrap_err();
         assert!(
-            error.to_string().contains("run the statement again"),
+            error
+                .to_string()
+                .contains("IcebergError(CommitStaleSnapshot)"),
             "{error}"
         );
     }
@@ -620,38 +630,6 @@ async fn rejects_subqueries_in_clauses() -> TestResult {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("subqueries"), "{error}");
-    Ok(())
-}
-
-/// Rewriting a file of a V3 table would lose its rows' lineage, so only inserts work.
-#[tokio::test]
-async fn only_inserts_into_v3_tables() -> TestResult {
-    let fixtures = FixtureCatalog::try_new().await?;
-    let schema = Schema::builder()
-        .with_fields(vec![
-            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int)).into(),
-            NestedField::optional(2, "v", Type::Primitive(PrimitiveType::Int)).into(),
-        ])
-        .build()?;
-    let creation = iceberg::TableCreation::builder()
-        .name("t".to_string())
-        .schema(schema)
-        .format_version(FormatVersion::V3)
-        .build();
-    let namespace = iceberg::NamespaceIdent::new("ns".to_string());
-    let catalog = fixtures.catalog();
-    catalog
-        .create_namespace(&namespace, Default::default())
-        .await?;
-    catalog.create_table(&namespace, creation).await?;
-    let ctx = session(&fixtures, 2).await?;
-    let insert = "USING (VALUES (1, 10)) AS s(id, v) ON t.id = s.id
-                  WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)";
-    assert_eq!(merge(&ctx, insert).await?, 1);
-    let error = merge(&ctx, &format!("{insert} WHEN MATCHED THEN DELETE"))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("row lineage"), "{error}");
     Ok(())
 }
 

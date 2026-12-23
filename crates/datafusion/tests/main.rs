@@ -26,11 +26,16 @@ mod limit_pushdown;
 mod merge_into;
 mod metadata_tables;
 mod page_index;
+mod partition_clause;
 #[cfg(feature = "proto")]
 mod physical_codec;
 mod plan_nodes;
 mod projection_pushdown;
+mod row_change_sql;
+mod row_changes;
 mod scan_metrics;
 mod schema_evolution;
+mod sql_check;
 mod statistics;
 mod table_lookup;
+mod table_metadata;

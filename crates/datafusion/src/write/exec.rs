@@ -43,9 +43,11 @@ use datafusion::physical_plan::{
     InputDistributionRequirements, PlanProperties, execute_input_stream,
 };
 use futures::StreamExt;
-use iceberg::arrow::{FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN};
+use iceberg::arrow::{
+    FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN, schema_to_arrow_schema,
+};
 use iceberg::spec::{
-    DataFile, DataFileFormat, FormatVersion, StructType, Transform,
+    DataFile, DataFileFormat, FormatVersion, SchemaRef, StructType, Transform,
     write_data_files_to_avro,
 };
 use iceberg::table::Table;
@@ -362,14 +364,26 @@ impl ExecutionPlan for IcebergWriteExec {
             .table_properties()
             .write_datafusion_fanout_enabled()
             .map_err(to_datafusion_error)?;
-        let task_writer = task_writer(&self.table, fanout_enabled)?;
+        let table_schema = self.table.metadata().current_schema().clone();
+        let task_writer = task_writer(&self.table, table_schema, fanout_enabled)?;
         let partition_type = self.table.metadata().default_partition_type().clone();
         let format_version = self.table.metadata().format_version();
+
+        let table_schema = schema_to_arrow_schema(self.table.metadata().current_schema())
+            .map_err(to_datafusion_error)?;
+        let input_schema = self.input.schema();
+        // With the table's nullability, so that a null in a required column fails.
+        let sink_fields = input_schema.fields().iter().map(|field| {
+            let nullable = table_schema
+                .field_with_name(field.name())
+                .map_or(field.is_nullable(), |column| column.is_nullable());
+            field.as_ref().clone().with_nullable(nullable)
+        });
 
         // Get input data
         let data = execute_input_stream(
             Arc::clone(&self.input),
-            self.input.schema(), // input schema may have projected column `_partition`
+            Arc::new(ArrowSchema::new(sink_fields.collect::<Vec<_>>())),
             partition,
             Arc::clone(&context),
         )?;
@@ -410,8 +424,11 @@ pub(crate) fn encode_data_files(
 }
 
 /// Builds the data file writer of one task from the properties of `table`.
+///
+/// `file_schema` is the table's schema, with row lineage columns if the rows have them.
 pub(crate) fn task_writer(
     table: &Table,
+    file_schema: SchemaRef,
     fanout_enabled: bool,
 ) -> Result<TaskWriter<impl IcebergWriterBuilder + use<>>> {
     // Get typed table properties
@@ -432,12 +449,10 @@ pub(crate) fn task_writer(
     // Build the writer from the already-parsed table properties so it honors
     // `write.parquet.*` settings (e.g. CDC). Arrow batches flowing through
     // DataFusion carry no field-id metadata, so match fields by name.
-    let mut parquet_file_writer_builder = ParquetWriterBuilder::from_table_properties(
-        &table_props,
-        table.metadata().current_schema().clone(),
-    )
-    .map_err(to_datafusion_error)?
-    .with_match_mode(FieldMatchMode::Name);
+    let mut parquet_file_writer_builder =
+        ParquetWriterBuilder::from_table_properties(&table_props, file_schema)
+            .map_err(to_datafusion_error)?
+            .with_match_mode(FieldMatchMode::Name);
     if let Some(encryption_manager) = table.encryption_manager() {
         parquet_file_writer_builder = parquet_file_writer_builder
             .with_encryption_manager(encryption_manager.clone());
