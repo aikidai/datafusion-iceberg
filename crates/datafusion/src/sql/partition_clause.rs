@@ -256,9 +256,12 @@ fn constant(expr: &SqlExpr, column: &str, data_type: &DataType) -> Result<Scalar
             text.parse::<i64>().ok().map(|n| n.to_string().into())
         }
         (Some(Constant::Number(text)), Int32 | Int64 | Decimal128(..))
-        | (Some(Constant::Date(text)), Date32 | Timestamp(..))
+        | (Some(Constant::Date(text)), Date32)
         | (Some(Constant::Timestamp(text)), Timestamp(..))
         | (Some(Constant::Text(text)), _) => exact(text, data_type),
+        (Some(Constant::Date(text)), Timestamp(..)) => {
+            exact(text, &Date32).and_then(|date| date.cast_to(data_type).ok())
+        }
         _ => None,
     };
     value.ok_or_else(|| {
@@ -297,7 +300,8 @@ fn exact(text: String, data_type: &DataType) -> Option<ScalarValue> {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || b"-:. T".contains(&byte));
             let has_offset = !is_local || text.bytes().skip(10).any(|byte| byte == b'-');
-            if digits > precision || (zone.is_none() && has_offset) {
+            let is_leap_second = text.get(17..19) == Some("60");
+            if digits > precision || is_leap_second || (zone.is_none() && has_offset) {
                 return None;
             }
         }

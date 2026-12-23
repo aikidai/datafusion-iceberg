@@ -563,12 +563,12 @@ async fn converts_values_exactly() -> TestResult<()> {
         (
             PrimitiveType::Timestamp,
             "'2026-12-23 10:30:00.123456', TIMESTAMP '2026-12-23T10:30:00', DATE '2026-12-23'",
-            "'2026-12-23 10:30:00.1234567', '2026-12-23 10:30:00+02:00', '2026-12-23 10:30:00-02:00', '2026-12-23 10:30:00Z', 5",
+            "'2026-12-23 10:30:00.1234567', '2026-12-23 10:30:00+02:00', '2026-12-23 10:30:00-02:00', '2026-12-23 10:30:00Z', 5, DATE '2026-12-23 10:00:00'",
         ),
         (
             PrimitiveType::Timestamptz,
-            "'2026-12-23 10:30:00', '2026-12-23 10:30:00+02:00'",
-            "'2026-12-23 10:30:00.1234567', '2026-12-23 10:30:00 Nowhere'",
+            "'2026-12-23 10:30:00', '2026-12-23 10:30:00+02:00', DATE '2026-12-23'",
+            "'2026-12-23 10:30:00.1234567', '2026-12-23 10:30:00 Nowhere', '2026-12-23 10:30:60', DATE '2026-12-23 10:00:00'",
         ),
         (PrimitiveType::Double, "NULL", "1.5, 1, 'x'"),
     ];
@@ -673,10 +673,14 @@ async fn converts_values_exactly() -> TestResult<()> {
     timestamp: PARTITION can't have cat = '2026-12-23 10:30:00-02:00'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
     timestamp: PARTITION can't have cat = '2026-12-23 10:30:00Z'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
     timestamp: PARTITION can't have cat = 5. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
+    timestamp: PARTITION can't have cat = DATE '2026-12-23 10:00:00'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
     timestamptz: '2026-12-23 10:30:00' as 2026-12-23T10:30:00Z, replaces=[cat = '2026-12-23T10:30:00Z']
     timestamptz: '2026-12-23 10:30:00+02:00' as 2026-12-23T08:30:00Z, replaces=[cat = '2026-12-23T08:30:00Z']
+    timestamptz: DATE '2026-12-23' as 2026-12-23T00:00:00Z, replaces=[cat = '2026-12-23T00:00:00Z']
     timestamptz: PARTITION can't have cat = '2026-12-23 10:30:00.1234567'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
     timestamptz: PARTITION can't have cat = '2026-12-23 10:30:00 Nowhere'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
+    timestamptz: PARTITION can't have cat = '2026-12-23 10:30:60'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
+    timestamptz: PARTITION can't have cat = DATE '2026-12-23 10:00:00'. The value must be a timestamp such as '2026-12-23 10:30:00', or NULL
     double: NULL as NULL, replaces=[cat IS NULL]
     double: This feature is not implemented: PARTITION can't have a value for cat, as it is of type Float64. Leave out the value, and use the dynamic overwrite mode
     double: This feature is not implemented: PARTITION can't have a value for cat, as it is of type Float64. Leave out the value, and use the dynamic overwrite mode
